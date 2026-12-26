@@ -38,7 +38,7 @@ type runtimeCase struct {
 	Caps                       map[string]hexBytes
 	Index, Batch, Height, Time uint64
 	Hash, Sender               hexBytes
-	Config                     [10]uint64
+	Config                     [11]uint64
 	Source, Payload            hexBytes
 	Halt                       bool
 	Receipt, Result            hexBytes

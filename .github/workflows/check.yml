@@ -17,6 +17,9 @@ on:
       worlds:
         description: How many sequences of inputs
         default: "10000"
+      batches:
+        description: How many sequences of inputs in batches
+        default: "1000"
 
 permissions:
   contents: read
@@ -66,10 +69,11 @@ jobs:
         working-directory: crate
       - run: cargo test --release --locked --workspace
         working-directory: crate
-      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS"
+      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS" "$BATCHES"
         working-directory: crate
         env:
           MUTANTS: ${{ inputs.mutants || '300000' }}
           GENERATED: ${{ inputs.generated || '5000' }}
           UNKNOWN: ${{ inputs.unknown || '100000' }}
           WORLDS: ${{ inputs.worlds || '10000' }}
+          BATCHES: ${{ inputs.batches || '1000' }}

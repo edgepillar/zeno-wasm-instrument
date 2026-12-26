@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Compares both crates with zeno-executor: the outcome of the deployment pipeline
 # on every module of three corpora, what calls of the first one do on both
-# engines, and what both make of sequences of inputs.
+# engines, what both make of sequences of inputs, the batches of such sequences,
+# the state tree with its proofs, and which encodings both accept.
 #
 #   ZENO_EXECUTOR=<checkout at f229340> ZENO_DOCS=<checkout> \
-#     ./check.sh [mutants] [generated] [with unknown operands] [worlds]
+#     ./check.sh [mutants] [generated] [with unknown operands] [worlds] \
+#     [worlds in batches]
 #
 # go-zenon has to stand where the executor's go.mod looks for it. The checkouts
 # are only read: the Go files are laid over the executor for the build.
@@ -14,6 +16,7 @@ mutants=${1:-300000}
 generated=${2:-5000}
 unknown=${3:-100000}
 worlds=${4:-10000}
+batches=${5:-1000}
 here=$(cd "$(dirname "$0")" && pwd)
 executor=$(cd "${ZENO_EXECUTOR:?set it to a checkout of zeno-executor}" && pwd)
 artifacts=$(cd "${ZENO_DOCS:?set it to a checkout of zeno-docs}" && pwd)/wasm-vm
@@ -25,13 +28,14 @@ cd "$here"
 cargo build --quiet --release --locked --workspace --examples
 examples=$here/target/release/examples
 
-python3 - "$executor/plugins/wasm" "$here/go" > "$work/overlay.json" <<'PY'
+python3 - "$executor/plugins/wasm" "$executor/internal/batch" "$here/go" > "$work/overlay.json" <<'PY'
 import json, sys
-plugin, go = sys.argv[1:]
+plugin, batch, go = sys.argv[1:]
 print(json.dumps({"Replace": {
     f"{plugin}/zz_outcomes_test.go": f"{go}/outcomes_test.go",
     f"{plugin}/zz_cases_test.go": f"{go}/cases_test.go",
     f"{plugin}/internal/engine/zz_runs_test.go": f"{go}/runs_test.go",
+    **{f"{batch}/zz_{name}_test.go": f"{go}/{name}_test.go" for name in ("batches", "encodings", "trees")},
 }}))
 PY
 
@@ -44,9 +48,18 @@ go_test() {
 }
 
 # The sequences go through a pipe: a million inputs are several gigabytes.
-mkfifo "$work/cases"
-"$examples/cases" 0 "$worlds" > "$work/cases" &
-CASES_FILE=$work/cases go_test TestCases ./plugins/wasm
+mkfifo "$work/pipe"
+"$examples/cases" 0 "$worlds" > "$work/pipe" &
+CASES_FILE=$work/pipe go_test TestCases ./plugins/wasm
+wait $!
+"$examples/cases" batches 0 "$batches" > "$work/pipe" &
+BATCHES_FILE=$work/pipe go_test TestBatches ./internal/batch
+wait $!
+"$examples/trees" 0 20000 > "$work/pipe" &
+TREES_FILE=$work/pipe go_test TestTrees ./internal/batch
+wait $!
+"$examples/encodings" 0 200000 > "$work/pipe" &
+ENCODINGS_FILE=$work/pipe go_test TestEncodings ./internal/batch
 wait $!
 
 export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases

@@ -4,7 +4,12 @@
 //!
 //! ```text
 //! cases <first world> <number of worlds> > <file or pipe>
+//! cases batches <first world> <number of worlds> > <file or pipe>
 //! ```
+//!
+//! With `batches` a line is a run of inputs and the batches a driver makes of
+//! them, for `go/batches_test.go`. Each batch also ran again from its bundle
+//! alone.
 //!
 //! A world is a state with a few contracts and what happens to them. Inputs aim
 //! at the edge of each rule: many are run once on a copy of the state, and their
@@ -24,8 +29,9 @@ use std::{
 
 use corpus::Random;
 use zeno_wasm_runtime::{
-    Address, AssetId, Context, Effects, Halt, Hash, Observed, Runtime, RuntimeConfig, Status, U256,
-    chunks_hash, path, receipt, sha3, state_root,
+    Address, Admitted, AssetId, Bounds, Context, Driver, Effects, Halt, Hash, Observed, Runtime,
+    RuntimeConfig, Status, Store, U256, chunks_hash, path, receipt, relayed, replay, sha3, sidecar,
+    state_root,
 };
 
 type Leaves = BTreeMap<Hash, Vec<u8>>;
@@ -46,6 +52,7 @@ const DEFAULT: RuntimeConfig = RuntimeConfig {
     max_topics_per_event: 4,
     max_outbox_per_execution: 32,
     max_chunked_payload: 256 << 10,
+    storage_fees: 0,
 };
 
 /// The module without the names the assembler keeps for people.
@@ -126,7 +133,31 @@ struct Generator {
     index: u64,
     chain_id: Hash,
     counts: BTreeMap<(&'static str, String), u64>,
+    /// Nothing but inputs changes the state any more.
+    calm: bool,
+    /// Deposits are small and no cap is, so that batches fill up.
+    plenty: bool,
+    /// More assets than a batch may move.
+    many_assets: bool,
+    run: Option<Run>,
 }
+
+/// Inputs on their way into batches.
+struct Run {
+    first: bool,
+    /// What changes before the first of them.
+    set: BTreeMap<Hash, Option<Vec<u8>>>,
+    inputs: Vec<Admitted>,
+    /// The root after the last of them.
+    root: Hash,
+    runtime: Runtime,
+    store: Store,
+    /// A halt ended the world.
+    over: bool,
+}
+
+const DOMAIN: u32 = 7;
+const EXECUTOR: Address = [3; 20];
 
 struct Case {
     context: Context,
@@ -163,7 +194,11 @@ impl Generator {
 
     fn asset(&mut self) -> AssetId {
         let mut asset = ZERO;
-        asset[31] = self.pick(&[0, 1, 2, 2, 2, 3]);
+        asset[31] = if self.many_assets {
+            self.random.below(19) as u8
+        } else {
+            self.pick(&[0, 1, 2, 2, 2, 3])
+        };
         asset
     }
 
@@ -179,6 +214,9 @@ impl Generator {
     }
 
     fn set(&mut self, path: Hash, value: Option<Vec<u8>>) {
+        if self.calm {
+            return;
+        }
         match &value {
             Some(value) => self.leaves.insert(path, value.clone()),
             None => self.leaves.remove(&path),
@@ -548,14 +586,15 @@ impl Generator {
         if self.random.chance(45) {
             return (ZERO, ZERO);
         }
-        let amount = self.pick(&[
+        let amounts = [
             number(1),
             number(7),
             number(1000),
             number(1 << 90),
             MAX,
             ZERO,
-        ]);
+        ];
+        let amount = self.pick(&amounts[..if self.plenty { 4 } else { 6 }]);
         (self.asset(), amount)
     }
 
@@ -875,8 +914,8 @@ impl Generator {
         for last in 0..40 {
             let mut asset = ZERO;
             asset[31] = last;
-            if self.random.chance(90) {
-                let cap = if last > 3 {
+            if self.plenty || self.random.chance(90) {
+                let cap = if last > 3 || self.plenty {
                     MAX
                 } else {
                     self.pick(&[MAX, MAX, MAX, number(1000), number(1)])
@@ -894,20 +933,23 @@ impl Generator {
         (result, state)
     }
 
+    fn change(&mut self, effects: &Effects) {
+        for (path, value) in &effects.writes {
+            match value {
+                Some(value) => self.leaves.insert(*path, value.clone()),
+                None => self.leaves.remove(path),
+            };
+        }
+    }
+
     /// Runs an input and writes it with what came out.
-    fn write(&mut self, first: bool, name: &'static str, case: &Case, out: &mut impl Write) {
-        let patch: Vec<String> = std::mem::take(&mut self.patch)
-            .into_iter()
-            .map(|(path, value)| match value {
-                Some(value) => format!("\"{}\":\"{}\"", hex(&path), hex(&value)),
-                None => format!("\"{}\":null", hex(&path)),
-            })
-            .collect();
-        let caps: Vec<String> = self
-            .caps
-            .iter()
-            .map(|(asset, cap)| format!("\"{}\":\"{}\"", hex(asset), hex(cap)))
-            .collect();
+    fn write(&mut self, first: bool, name: &'static str, case: Case, out: &mut impl Write) {
+        if self.run.is_some() {
+            return self.collect(name, case, out);
+        }
+        let case = &case;
+        let patch = leaves_json(&std::mem::take(&mut self.patch));
+        let caps = caps_json(&self.caps);
         let (result, state) = self.run(case);
         let batch = case.context.input_index / 7;
         let (label, expected) = match result {
@@ -932,12 +974,7 @@ impl Generator {
                     })
                     .collect();
                 let before = state_root(&self.leaves);
-                for (path, value) in &effects.writes {
-                    match value {
-                        Some(value) => self.leaves.insert(*path, value.clone()),
-                        None => self.leaves.remove(path),
-                    };
-                }
+                self.change(&effects);
                 let after = state_root(&self.leaves);
                 if name == "deploy" && effects.status == Status::Success {
                     self.contracts.push(effects.contract);
@@ -953,40 +990,226 @@ impl Generator {
         };
         *self.counts.entry((name, label)).or_default() += 1;
 
-        let Context {
-            input_index,
-            momentum_height,
-            momentum_time,
-            momentum_hash,
-            sender,
-            config,
-            source_data,
-        } = &case.context;
-        let config = [
-            config.max_call_payload.into(),
-            config.max_input_gas,
-            config.max_return_data.into(),
-            config.max_execution_result.into(),
-            config.max_state_value_size.into(),
-            config.max_events_per_execution.into(),
-            config.max_event_data_size.into(),
-            config.max_topics_per_event.into(),
-            config.max_outbox_per_execution.into(),
-            config.max_chunked_payload.into(),
-        ];
         writeln!(
             out,
-            "{{\"first\":{first},\"set\":{{{}}},\"caps\":{{{}}},\"index\":{input_index},\"batch\":{batch},\
-             \"height\":{momentum_height},\"time\":{momentum_time},\"hash\":\"{}\",\"sender\":\"{}\",\
-             \"config\":{config:?},\"source\":\"{}\",\"payload\":\"{}\",{expected}}}",
-            patch.join(","),
-            caps.join(","),
-            hex(momentum_hash),
-            hex(sender),
-            hex(source_data),
-            hex(&case.payload),
+            "{{\"first\":{first},\"set\":{patch},\"caps\":{caps},\"batch\":{batch},{},{expected}}}",
+            input_json(&case.context, &case.payload),
         )
         .expect("write a case");
+    }
+
+    /// Puts an input into the run. What changes the state otherwise ends one.
+    fn collect(&mut self, name: &'static str, case: Case, out: &mut impl Write) {
+        let patch = std::mem::take(&mut self.patch);
+        if !patch.is_empty() {
+            self.close(out);
+        }
+        let result = self.run(&case).0;
+        let halts = result.is_err();
+        // A halt ends the driver, so it only comes last.
+        if halts && !self.random.chance(10) {
+            self.run.as_mut().expect("batches").set.extend(patch);
+            return;
+        }
+        let fee = match self.random.below(300) {
+            0 => MAX,
+            _ if name == "buy storage" => number(self.random.next().into()),
+            _ => ZERO,
+        };
+        let label = match result {
+            Err(halt) => format!("halt: {}", halt.0),
+            Ok((effects, _)) => {
+                if name == "deploy" && effects.status == Status::Success {
+                    self.contracts.push(effects.contract);
+                }
+                self.change(&effects);
+                format!("{:?}", effects.status)
+            }
+        };
+        *self.counts.entry((name, label)).or_default() += 1;
+        let root = state_root(&self.leaves);
+        let (ordinal, used_plasma) = (self.random.below(5) as u32, self.random.next() >> 44);
+        let run = self.run.as_mut().expect("batches");
+        run.root = root;
+        run.set.extend(patch);
+        run.inputs.push(Admitted {
+            context: case.context,
+            payload: case.payload,
+            ordinal,
+            used_plasma,
+            fee,
+            caps: self.caps.clone(),
+        });
+        if halts {
+            self.close(out);
+            self.run.as_mut().expect("batches").over = true;
+        }
+    }
+
+    /// Gives the inputs of the run to a driver and writes the batches it makes.
+    fn close(&mut self, out: &mut impl Write) {
+        let Some(run) = self.run.as_mut().filter(|run| !run.inputs.is_empty()) else {
+            return;
+        };
+        let inputs = std::mem::take(&mut run.inputs);
+        let set = std::mem::take(&mut run.set);
+        let first = std::mem::take(&mut run.first);
+        let root = run.root;
+        let (runtime, mut store) = (
+            std::mem::replace(&mut run.runtime, Runtime::new("testnet")),
+            std::mem::take(&mut run.store),
+        );
+        let writes: Vec<_> = set.clone().into_iter().collect();
+        store.apply(&writes).expect("the store is whole");
+
+        let first_batch = self.random.next() >> 40;
+        let mut driver = Driver::new(runtime, store, DOMAIN, EXECUTOR, first_batch);
+        if self.random.chance(25) {
+            driver.limits.check_bytes = self.random.below(600_000) as u64;
+        }
+        let check_bytes = driver.limits.check_bytes;
+        let (mut batches, mut halted) = (Vec::new(), false);
+        let mut source = inputs.iter().cloned();
+        loop {
+            match driver.next_batch(&mut source) {
+                Ok(Some(batch)) => batches.push(batch),
+                Ok(None) => break,
+                Err(halt) => {
+                    *self.counts.entry(("run", halt.0.to_owned())).or_default() += 1;
+                    halted = true;
+                    break;
+                }
+            }
+        }
+        let (mut runtime, store) = driver.into_state();
+        if !halted {
+            assert_eq!(store.tree().root(), root);
+        }
+
+        let mut mutants = Vec::new();
+        for batch in &batches {
+            let of = &batch.commitment;
+            let inputs: Vec<Admitted> = (inputs.iter())
+                .filter(|input| {
+                    (of.first_input..=of.last_input).contains(&input.context.input_index)
+                })
+                .cloned()
+                .collect();
+            let mut again = |bundle: &[u8]| {
+                let head = (DOMAIN, EXECUTOR, of.batch);
+                replay(&mut runtime, head, &of.state_before, &inputs, bundle)
+            };
+            assert_eq!(again(&batch.bundle).as_ref(), Ok(batch));
+            let reason = format!("{} inputs", if inputs.len() == 64 { "64" } else { "fewer" });
+            *self.counts.entry(("batch", reason)).or_default() += 1;
+            if batch.bundle.len() < 60_000 && self.random.chance(30) {
+                let mutant = mutate(&mut self.random, &batch.bundle);
+                if mutant != batch.bundle {
+                    let halt = again(&mutant).expect_err("no other bundle is right");
+                    *self
+                        .counts
+                        .entry(("mutant", halt.0.to_owned()))
+                        .or_default() += 1;
+                }
+                mutants.push(format!(
+                    "{{\"bytes\":\"{}\",\"wide\":{},\"bounded\":{}}}",
+                    hex(&mutant),
+                    Bounds::widest().decode(&mutant).is_ok(),
+                    Bounds::of(&DEFAULT).decode(&mutant).is_ok(),
+                ));
+            }
+        }
+
+        let (mut caps, mut chain) = (None, ZERO);
+        let lines: Vec<String> = (inputs.iter())
+            .map(|input| {
+                let same = caps.replace(&input.caps) == Some(&input.caps);
+                // An input that halts can be one L1 has no record of.
+                chain = (input.record()).map_or(ZERO, |record| record.chain(&chain));
+                format!(
+                    "{{\"caps\":{},\"ordinal\":{},\"plasma\":{},\"fee\":\"{}\",\"chain\":\"{}\",{}}}",
+                    if same {
+                        "null".to_owned()
+                    } else {
+                        caps_json(&input.caps)
+                    },
+                    input.ordinal,
+                    input.used_plasma,
+                    hex(&input.fee),
+                    hex(&chain),
+                    input_json(&input.context, &input.payload),
+                )
+            })
+            .collect();
+        let batches: Vec<String> = (batches.iter())
+            .map(|batch| {
+                let messages = relayed(&batch.bundle, &batch.commitment.outbox);
+                let messages: Vec<String> = (messages.expect("the bundle is its own").iter())
+                    .map(|one| format!("[\"{}\",\"{}\"]", hex(&one.message), hex(&one.proof)))
+                    .collect();
+                format!(
+                    "{{\"commitment\":\"{}\",\"receipts\":\"{}\",\"bundle\":\"{}\",\"relayed\":[{}]}}",
+                    hex(&batch.commitment.encode()),
+                    hex(&sidecar(&batch.receipts)),
+                    hex(&batch.bundle),
+                    messages.join(","),
+                )
+            })
+            .collect();
+        writeln!(
+            out,
+            "{{\"first\":{first},\"set\":{},\"check\":{check_bytes},\"batch\":{first_batch},\"inputs\":[{}],\
+             \"batches\":[{}],\"halt\":{halted},\"mutants\":[{}]}}",
+            leaves_json(&set),
+            lines.join(","),
+            batches.join(","),
+            mutants.join(","),
+        )
+        .expect("write a run");
+        let run = self.run.as_mut().expect("batches");
+        (run.runtime, run.store) = (runtime, store);
+    }
+
+    /// As many messages for L1 as one input may send, so that a few inputs have
+    /// more than a batch hands over.
+    fn flood(&mut self) -> (&'static str, Case) {
+        let mut context = self.context();
+        context.config = RuntimeConfig {
+            max_call_payload: 60_000,
+            max_outbox_per_execution: 255,
+            max_execution_result: 1 << 17,
+            ..DEFAULT
+        };
+        let contract = self.contracts[0];
+        // Eleven of them are 2112 messages, what a batch hands over, or one more.
+        let messages = match self.random.below(20) {
+            0 => 200 + self.random.below(56) as u32,
+            1 | 2 => 193,
+            _ => 192,
+        };
+        let mut blob = vec![0, 1];
+        blob.extend(context.input_index.to_be_bytes());
+        blob.extend([0; 8]);
+        blob.extend(messages.to_be_bytes());
+        for at in 0..messages {
+            blob.extend(contract);
+            blob.extend(context.input_index.to_be_bytes());
+            blob.extend(at.to_be_bytes());
+            let mut asset = ZERO;
+            asset[31] = 1;
+            if at % 3 == 0 {
+                blob.push(2);
+            } else {
+                blob.push(1);
+                blob.extend([5; 20]);
+            }
+            blob.extend([asset, number(1)].concat());
+            blob.extend([0; 4]);
+        }
+        blob.extend([0; 4 + 32]);
+        let data = [&[0], &blob[..]].concat();
+        let payload = self.plain(&contract, 90_000_000, (ZERO, ZERO), &data);
+        ("flood", Case { context, payload })
     }
 
     fn world(&mut self, world: u64, out: &mut impl Write) {
@@ -995,7 +1218,12 @@ impl Generator {
         self.patch.clear();
         self.contracts.clear();
         self.index = self.random.next() >> 20;
+        (self.calm, self.plenty, self.many_assets) = (false, false, false);
         self.caps();
+        if let Some(run) = &mut self.run {
+            (run.first, run.over, run.store) = (true, false, Store::default());
+            run.set.clear();
+        }
 
         // Two contracts: one that never changes, one with an owner.
         for policy in [0, 1] {
@@ -1022,7 +1250,7 @@ impl Generator {
             if self.random.chance(85) {
                 self.set_quota(&contract, 20_000, 0);
             }
-            self.write(policy == 0, "deploy", &Case { context, payload }, out);
+            self.write(policy == 0, "deploy", Case { context, payload }, out);
             assert_eq!(self.contracts.last(), Some(&contract));
         }
 
@@ -1038,22 +1266,125 @@ impl Generator {
             self.set_quota(&[0; 32], 20_000, 0);
         }
 
-        for _ in 0..self.random.below(24) {
+        // Longer runs of inputs make fuller batches.
+        let flood = self.run.is_some() && self.random.chance(5);
+        let mut inputs = self.random.below(24);
+        if self.run.is_some() && self.random.chance(50) {
+            for contract in self.contracts.clone() {
+                self.hold_many(&contract);
+            }
+            self.plenty = flood || self.random.chance(50);
+            self.many_assets = !flood && self.random.chance(20);
+            if self.plenty {
+                self.caps();
+            }
+            if flood {
+                let balance = Self::custody_path(
+                    &self.contracts[0],
+                    &core::array::from_fn(|at| u8::from(at == 31)),
+                );
+                self.set(balance, Some(number(1 << 40).to_vec()));
+            }
+            self.calm = true;
+            inputs = self.random.below(180);
+        }
+        for _ in 0..inputs {
+            if self.run.as_ref().is_some_and(|run| run.over) {
+                break;
+            }
             if self.random.chance(15) {
                 self.disturb();
             }
-            if self.random.chance(10) {
+            if self.random.chance(if self.calm { 1 } else { 10 }) {
                 self.caps();
             }
             let (name, case) = match self.random.below(100) {
+                0..=80 if flood && self.calm => self.flood(),
                 0..=71 => self.call(),
                 72..=85 => self.deployer(),
                 86..=92 => self.storage(),
                 _ => self.odd(),
             };
-            self.write(false, name, &case, out);
+            self.write(false, name, case, out);
+        }
+        self.close(out);
+    }
+}
+
+fn leaves_json(leaves: &BTreeMap<Hash, Option<Vec<u8>>>) -> String {
+    let leaves: Vec<String> = (leaves.iter())
+        .map(|(path, value)| match value {
+            Some(value) => format!("\"{}\":\"{}\"", hex(path), hex(value)),
+            None => format!("\"{}\":null", hex(path)),
+        })
+        .collect();
+    format!("{{{}}}", leaves.join(","))
+}
+
+fn caps_json(caps: &BTreeMap<AssetId, U256>) -> String {
+    let caps: Vec<String> = (caps.iter())
+        .map(|(asset, cap)| format!("\"{}\":\"{}\"", hex(asset), hex(cap)))
+        .collect();
+    format!("{{{}}}", caps.join(","))
+}
+
+/// The fields of one input.
+fn input_json(context: &Context, payload: &[u8]) -> String {
+    let Context {
+        input_index,
+        momentum_height,
+        momentum_time,
+        momentum_hash,
+        sender,
+        config,
+        source_data,
+    } = context;
+    let config = [
+        config.max_call_payload.into(),
+        config.max_input_gas,
+        config.max_return_data.into(),
+        config.max_execution_result.into(),
+        config.max_state_value_size.into(),
+        config.max_events_per_execution.into(),
+        config.max_event_data_size.into(),
+        config.max_topics_per_event.into(),
+        config.max_outbox_per_execution.into(),
+        config.max_chunked_payload.into(),
+        config.storage_fees.into(),
+    ];
+    format!(
+        "\"index\":{input_index},\"height\":{momentum_height},\"time\":{momentum_time},\"hash\":\"{}\",\
+         \"sender\":\"{}\",\"config\":{config:?},\"source\":\"{}\",\"payload\":\"{}\"",
+        hex(momentum_hash),
+        hex(sender),
+        hex(source_data),
+        hex(payload),
+    )
+}
+
+/// A bundle with something wrong in it: any byte, a length, or a part of it gone.
+fn mutate(random: &mut Random, bundle: &[u8]) -> Vec<u8> {
+    let mut out = bundle.to_vec();
+    match random.below(8) {
+        0 => out.truncate(random.below(out.len())),
+        1 => out.extend(vec![0; 1 + random.below(40)]),
+        2 => {
+            // The first record twice, or another index.
+            let at = random.below(8);
+            out[at] = random.next() as u8;
+        }
+        3 => {
+            let at = random.below(out.len());
+            let end = (at + 1 + random.below(80)).min(out.len());
+            out.drain(at..end);
+        }
+        4 => out.extend(bundle),
+        _ => {
+            let at = random.below(out.len());
+            out[at] ^= 1 << random.below(8);
         }
     }
+    out
 }
 
 fn add(a: U256, b: U256) -> U256 {
@@ -1067,12 +1398,16 @@ fn add(a: U256, b: U256) -> U256 {
 }
 
 fn main() {
-    let args: Vec<u64> = env::args()
-        .skip(1)
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let batches = args.first().is_some_and(|arg| arg == "batches");
+    if batches {
+        args.remove(0);
+    }
+    let args: Vec<u64> = (args.iter())
         .map(|arg| arg.parse().expect("a number"))
         .collect();
     let [first, worlds] = args[..] else {
-        eprintln!("cases <first world> <number of worlds>");
+        eprintln!("cases [batches] <first world> <number of worlds>");
         std::process::exit(2);
     };
     let mut generator = Generator {
@@ -1086,13 +1421,28 @@ fn main() {
         index: 0,
         chain_id: sha3(&[b"ZENON_WASM_L2:testnet"]),
         counts: BTreeMap::new(),
+        calm: false,
+        plenty: false,
+        many_assets: false,
+        run: batches.then(|| Run {
+            first: true,
+            set: BTreeMap::new(),
+            inputs: Vec::new(),
+            root: ZERO,
+            runtime: Runtime::new("testnet"),
+            store: Store::default(),
+            over: false,
+        }),
     };
     let mut out = BufWriter::with_capacity(1 << 20, stdout().lock());
     for world in first..first + worlds {
         generator.world(world, &mut out);
     }
     out.flush().expect("write the cases");
-    let total: u64 = generator.counts.values().sum();
+    let total: u64 = (generator.counts.iter())
+        .filter(|((name, _), _)| !["run", "batch", "mutant"].contains(name))
+        .map(|(_, count)| count)
+        .sum();
     eprintln!("{total} inputs in {worlds} worlds");
     for ((name, label), count) in &generator.counts {
         eprintln!("{count:>9}  {name}: {label}");
