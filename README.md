@@ -4,7 +4,7 @@
 
 The module validator and the instrumenter of [zeno-executor](https://github.com/Zeno-L2/zeno-executor) in Rust, with the checks that compare them with the Go code byte for byte.
 
-[`runtime/`](runtime/README.md) is the next layer on top of it: what the executor does with a whole input, from its encoding to its receipt.
+[`runtime/`](runtime/README.md) is the next layer on top of it: what the executor does with a whole input, from its encoding to its receipt, and with a batch of them, whether it has the whole state or only the proofs in a bundle.
 
 A deployed contract's `CodeHash` is the SHA3-256 of its instrumented module. A Rust state transition function, in a worker or in a zkVM guest, therefore has to produce the same instrumented bytes as the Go executor. [R14 § 7](https://github.com/Zeno-L2/zeno-docs/blob/main/research/proving/R14-wasmi-runtime-configuration.md) in zeno-docs lists what fixes those bytes. This is the port it asks for, for release 0.1.1 and `metering_version = 1`.
 

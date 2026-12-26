@@ -4,9 +4,14 @@
 //! It follows `plugins/wasm` of zeno-executor at `f229340` (release 0.1.1,
 //! `metering_version = 1`), with wasmi in the place of wazero. The deployment
 //! pipeline is the crate beside it, `zeno-wasm-instrument`.
+//!
+//! Above that stand the batches (`Driver`) and their check without a state
+//! (`replay`), and below it the state tree with its proofs (`Tree`).
 
 #![forbid(unsafe_code)]
 
+mod batch;
+mod bundle;
 mod codec;
 mod commit;
 mod deployer;
@@ -15,6 +20,7 @@ mod gas;
 mod key;
 mod settle;
 mod state;
+mod tree;
 mod u256;
 
 use std::collections::BTreeMap;
@@ -24,13 +30,16 @@ use settle::{Quota, Settlement};
 use u256::ZERO;
 use zeno_wasm_instrument::{Shape, derive};
 
+pub use batch::{Admitted, Batch, Commitment, Driver, Flow, Limits, Relayed, relayed, replay};
+pub use bundle::{Bounds, Record};
 pub use codec::{
-    Address, AssetId, Event, Hash, Malformed, Message, Path, RuntimeConfig, Target, Write,
-    chunks_hash, execution_result,
+    Address, AssetId, Event, ExecutionResult, Hash, InputRecord, Malformed, Message, Path,
+    RuntimeConfig, Target, Write, chunks_hash,
 };
-pub use commit::{receipt, sha3, state_root};
+pub use commit::{in_list, list_proofs, receipt, sha3, sidecar, state_root};
 pub use key::path;
-pub use state::{Observed, State};
+pub use state::{Held, Observed, State, Store, Witness};
+pub use tree::{Claim, EMPTY, Leaf, Refused, Tree};
 pub use u256::U256;
 
 const CONTEXT_VERSION: u16 = 1;
@@ -163,7 +172,7 @@ impl Runtime {
         }
         let input = Input::decode(payload, &context.config)
             .map_err(|Malformed| Halt("the input is not canonical"))?;
-        let input_hash = codec::input_hash(&input, payload);
+        let input_hash = sha3(&[codec::canonical(&input, payload)]);
         let chunked = matches!(input, Input::Chunked { .. });
         if chunked == context.source_data.is_empty() && !matches!(input, Input::Unsupported) {
             return Err(Halt(
@@ -198,13 +207,6 @@ impl Runtime {
                 }
             }
         };
-        // Only a deployment and an upgrade can: they return two hashes, whatever
-        // the bound is. The driver cannot encode their result then.
-        if effects.return_data.len() > context.config.max_return_data as usize {
-            return Err(Halt(
-                "max_return_data is below the runtime's own return data",
-            ));
-        }
         Ok((effects, input_hash))
     }
 

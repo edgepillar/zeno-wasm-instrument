@@ -7,7 +7,7 @@ use sha3::{Digest, Sha3_256};
 
 use crate::{
     Effects,
-    codec::{Event, Hash, Message, Path, encode_writes},
+    codec::{Event, Hash, Message, Path, encode_writes, put_bytes},
 };
 
 const RECEIPT_VERSION: u16 = 1;
@@ -51,19 +51,83 @@ fn subtree_root(leaves: &[(Path, Hash)]) -> Hash {
     sha3(&[&[1, level], &subtree_root(left), &subtree_root(right)])
 }
 
-/// The root over a list, in its order. A node without a sibling moves up as it is.
-fn list_root(elements: impl Iterator<Item = Vec<u8>>) -> Hash {
-    let mut level: Vec<Hash> = elements.map(|element| sha3(&[&[0], &element])).collect();
-    while level.len() > 1 {
-        level = level
+/// The most steps Settlement follows in the proof of a list.
+const MAX_LIST_DEPTH: usize = 22;
+
+/// The levels of the tree over a list, in its order, from the leaves to the root.
+/// A node without a sibling moves up as it is.
+fn list_levels(elements: impl Iterator<Item = Vec<u8>>) -> Vec<Vec<Hash>> {
+    let mut levels = vec![elements.map(|element| sha3(&[&[0], &element])).collect()];
+    loop {
+        let last: &Vec<Hash> = levels.last().expect("the leaves are there");
+        if last.len() <= 1 {
+            return levels;
+        }
+        let next = last
             .chunks(2)
             .map(|pair| match pair {
                 [left, right] => sha3(&[&[1], left, right]),
                 _ => pair[0],
             })
             .collect();
+        levels.push(next);
     }
-    level.first().copied().unwrap_or_default()
+}
+
+pub(crate) fn list_root(elements: impl Iterator<Item = Vec<u8>>) -> Hash {
+    let levels = list_levels(elements);
+    levels[levels.len() - 1]
+        .first()
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The root over a list, and for each element the proof that it is in it.
+pub fn list_proofs(elements: &[Vec<u8>]) -> (Hash, Vec<Vec<u8>>) {
+    let levels = list_levels(elements.iter().cloned());
+    let (root, below) = levels.split_last().expect("the leaves are there");
+    let proofs = (0..elements.len())
+        .map(|mut at| {
+            let mut steps: Vec<(u8, Hash)> = Vec::new();
+            for level in below {
+                // 0 puts the sibling on the left, 1 on the right.
+                if let Some(sibling) = level.get(at ^ 1) {
+                    steps.push((u8::from(at % 2 == 0), *sibling));
+                }
+                at /= 2;
+            }
+            let mut proof = (steps.len() as u32).to_be_bytes().to_vec();
+            for (side, sibling) in steps {
+                proof.push(side);
+                proof.extend(sibling);
+            }
+            proof
+        })
+        .collect();
+    (root.first().copied().unwrap_or_default(), proofs)
+}
+
+/// Whether a proof puts `element` into the list with this root.
+pub fn in_list(root: &Hash, element: &[u8], proof: &[u8]) -> bool {
+    let Some((count, steps)) = proof.split_first_chunk::<4>() else {
+        return false;
+    };
+    let (steps, rest) = steps.as_chunks::<33>();
+    if u32::from_be_bytes(*count) as usize != steps.len()
+        || !rest.is_empty()
+        || steps.len() > MAX_LIST_DEPTH
+    {
+        return false;
+    }
+    let mut hash = sha3(&[&[0], element]);
+    for [side, sibling @ ..] in steps {
+        hash = match side {
+            0 => sha3(&[&[1], sibling, &hash]),
+            1 => sha3(&[&[1], &hash, sibling]),
+            _ => return false,
+        };
+    }
+    hash == *root
 }
 
 /// The canonical receipt of one input. Follows `assembleReceipt` of
@@ -86,5 +150,14 @@ pub fn receipt(input_index: u64, input_hash: &Hash, batch_id: u64, effects: &Eff
     out.extend((effects.events.len() as u32).to_be_bytes());
     out.extend(list_root(effects.outbox.iter().map(Message::encode)));
     out.extend((effects.outbox.len() as u32).to_be_bytes());
+    out
+}
+
+/// The receipts of a batch as a node stores them beside the bundle.
+pub fn sidecar(receipts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = (receipts.len() as u32).to_be_bytes().to_vec();
+    for receipt in receipts {
+        put_bytes(&mut out, receipt);
+    }
     out
 }

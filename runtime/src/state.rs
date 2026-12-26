@@ -1,8 +1,12 @@
-//! The state an input sees, and what it saw. Follows `internal/state/accessor.go`.
+//! The state an input sees, and what it saw. Follows `internal/state`.
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use crate::{Halt, codec::Path};
+use crate::{
+    Halt,
+    codec::{Hash, Path, Write},
+    tree::{Leaf, Tree},
+};
 
 /// The state before an input. An error halts the batch: a node that cannot read
 /// its state has no outcome to report.
@@ -20,6 +24,103 @@ impl State for BTreeMap<Path, Vec<u8>> {
 
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, Halt> {
         Ok(self.get(path).cloned())
+    }
+}
+
+/// The whole state: every value, and the tree over them.
+#[derive(Clone, Debug, Default)]
+pub struct Store {
+    values: BTreeMap<Path, Vec<u8>>,
+    tree: Tree,
+}
+
+impl Store {
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    /// Applies the writes of an input and returns the root after them.
+    pub fn apply(&mut self, writes: &[Write]) -> Result<Hash, Halt> {
+        for (path, value) in writes {
+            self.tree.write(path, value.as_deref())?;
+            match value {
+                Some(value) => self.values.insert(*path, value.clone()),
+                None => self.values.remove(path),
+            };
+        }
+        Ok(self.tree.root())
+    }
+}
+
+impl State for Store {
+    fn len(&self, path: &Path) -> Result<Option<u32>, Halt> {
+        State::len(&self.values, path)
+    }
+
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, Halt> {
+        self.values.read(path)
+    }
+}
+
+/// What a witness says of a value. The numbers are the forms of a bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Held {
+    /// There is none.
+    Absent = 0,
+    /// All of it: an input read it.
+    Value(Vec<u8>) = 1,
+    /// Its length and its hash: an input asked for its length, or wrote over it.
+    Digest { len: u32, hash: Hash } = 2,
+}
+
+/// One key of the state before an input, with its proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Witness {
+    pub path: Path,
+    pub held: Held,
+    pub proof: Vec<u8>,
+}
+
+impl Witness {
+    /// The leaf the proof has to show.
+    pub fn leaf(&self) -> Option<Leaf> {
+        match &self.held {
+            Held::Absent => None,
+            Held::Value(value) => Some(Leaf::new(self.path, value)),
+            Held::Digest { len, hash } => Some(Leaf {
+                path: self.path,
+                len: *len,
+                value_hash: *hash,
+            }),
+        }
+    }
+}
+
+/// The part of a state its witnesses show. What they do not show halts.
+pub(crate) struct Witnessed(pub(crate) BTreeMap<Path, Held>);
+
+impl Witnessed {
+    fn held(&self, path: &Path) -> Result<&Held, Halt> {
+        self.0.get(path).ok_or(Halt("no witness shows a key"))
+    }
+}
+
+impl State for Witnessed {
+    fn len(&self, path: &Path) -> Result<Option<u32>, Halt> {
+        Ok(match self.held(path)? {
+            Held::Absent => None,
+            Held::Value(value) => Some(value.len() as u32),
+            Held::Digest { len, .. } => Some(*len),
+        })
+    }
+
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, Halt> {
+        match self.held(path)? {
+            Held::Absent => Ok(None),
+            Held::Value(value) => Ok(Some(value.clone())),
+            Held::Digest { .. } => Err(Halt("a witness has only the hash of a value read")),
+        }
     }
 }
 
