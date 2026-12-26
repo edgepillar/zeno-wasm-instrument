@@ -1,0 +1,71 @@
+name: check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mutants:
+        description: How many mutants to compare
+        default: "300000"
+      generated:
+        description: How many modules to generate
+        default: "5000"
+      unknown:
+        description: How many modules with operands of unknown type
+        default: "100000"
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ZENO_DOCS: ${{ github.workspace }}/zeno/zeno-docs
+      ZENO_EXECUTOR: ${{ github.workspace }}/zeno/zeno-executor
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: crate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Zeno-L2/zeno-docs
+          ref: dfd12b806e6a222ff18d7624bb57ca302b149947
+          path: zeno/zeno-docs
+          persist-credentials: false
+      # Release 0.1.1, and the go-zenon commit its go.mod pins, in the layout
+      # that go.mod expects.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Zeno-L2/zeno-executor
+          ref: zeno-exec-v0.1.1
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: digitalSloth/go-zenon
+          ref: 1622f4339e3aa6729714234dab002cdc5d946d0c
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - run: ./scripts/check-go-zenon.sh
+        working-directory: zeno/zeno-executor
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: zeno/zeno-executor/go.mod
+          cache-dependency-path: zeno/zeno-executor/go.sum
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup target add wasm32v1-none
+      # The library must build where there is no standard library.
+      - run: cargo build --locked --lib --target wasm32v1-none
+        working-directory: crate
+      - run: cargo test --release --locked
+        working-directory: crate
+      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN"
+        working-directory: crate
+        env:
+          MUTANTS: ${{ inputs.mutants || '300000' }}
+          GENERATED: ${{ inputs.generated || '5000' }}
+          UNKNOWN: ${{ inputs.unknown || '100000' }}
