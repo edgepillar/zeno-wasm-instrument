@@ -1,0 +1,1100 @@
+//! Writes sequences of inputs, one JSON object a line, each with what this crate
+//! makes of it. `go/cases_test.go` gives the same inputs to zeno-executor and
+//! compares.
+//!
+//! ```text
+//! cases <first world> <number of worlds> > <file or pipe>
+//! ```
+//!
+//! A world is a state with a few contracts and what happens to them. Inputs aim
+//! at the edge of each rule: many are run once on a copy of the state, and their
+//! gas limit, a bound of the domain or a leaf is then set to exactly what the
+//! input needs, or to one less.
+
+#[path = "../../examples/corpus/mod.rs"]
+mod corpus;
+
+use std::{
+    collections::BTreeMap,
+    env,
+    fmt::Write as _,
+    io::{BufWriter, Write, stdout},
+    rc::Rc,
+};
+
+use corpus::Random;
+use zeno_wasm_runtime::{
+    Address, AssetId, Context, Effects, Halt, Hash, Observed, Runtime, RuntimeConfig, Status, U256,
+    chunks_hash, path, receipt, sha3, state_root,
+};
+
+type Leaves = BTreeMap<Hash, Vec<u8>>;
+
+const SCRIPT: &str = include_str!("script.wat");
+const DEPLOYER: &[u8] = b"ZENON_WASM_L2:deployer";
+const MAX: U256 = [0xFF; 32];
+const ZERO: U256 = [0; 32];
+
+const DEFAULT: RuntimeConfig = RuntimeConfig {
+    max_call_payload: 8 << 10,
+    max_input_gas: 100_000_000,
+    max_return_data: 4 << 10,
+    max_execution_result: 32 << 10,
+    max_state_value_size: 16 << 10,
+    max_events_per_execution: 64,
+    max_event_data_size: 1 << 10,
+    max_topics_per_event: 4,
+    max_outbox_per_execution: 32,
+    max_chunked_payload: 256 << 10,
+};
+
+/// The module without the names the assembler keeps for people.
+fn assemble(text: &str) -> Vec<u8> {
+    let module = wat::parse_str(text).expect("the contract assembles");
+    let mut out = module[..8].to_vec();
+    let mut at = 8;
+    while at < module.len() {
+        let start = at;
+        at += 1;
+        let (mut len, mut shift) = (0, 0);
+        loop {
+            len |= usize::from(module[at] & 0x7F) << shift;
+            shift += 7;
+            at += 1;
+            if module[at - 1] < 0x80 {
+                break;
+            }
+        }
+        at += len;
+        if module[start] != 0 {
+            out.extend(&module[start..at]);
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+fn number(value: u128) -> U256 {
+    let mut number = ZERO;
+    number[16..].copy_from_slice(&value.to_be_bytes());
+    number
+}
+
+/// One more or one less. It wraps.
+fn step(mut value: U256, up: bool) -> U256 {
+    for byte in value.iter_mut().rev() {
+        let (next, carry) = if up {
+            byte.overflowing_add(1)
+        } else {
+            byte.overflowing_sub(1)
+        };
+        *byte = next;
+        if !carry {
+            break;
+        }
+    }
+    value
+}
+
+fn half(value: U256) -> U256 {
+    let mut out = value;
+    for at in (0..32).rev() {
+        out[at] = value[at] >> 1 | if at > 0 { value[at - 1] << 7 } else { 0 };
+    }
+    out
+}
+
+fn sized(bytes: &[u8]) -> Vec<u8> {
+    [&(bytes.len() as u32).to_be_bytes(), bytes].concat()
+}
+
+struct Generator {
+    random: Random,
+    runtime: Runtime,
+    script: Vec<u8>,
+    leaves: Leaves,
+    /// What the next line sets before its input.
+    patch: BTreeMap<Hash, Option<Vec<u8>>>,
+    caps: BTreeMap<AssetId, U256>,
+    contracts: Vec<Hash>,
+    index: u64,
+    chain_id: Hash,
+    counts: BTreeMap<(&'static str, String), u64>,
+}
+
+struct Case {
+    context: Context,
+    payload: Vec<u8>,
+}
+
+impl Generator {
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.random.below(from.len())].clone()
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.random.next() as u8).collect()
+    }
+
+    /// One of six addresses. Now and then an embedded contract's.
+    fn sender(&mut self) -> Address {
+        let mut sender = [u8::from(self.random.chance(6)); 20];
+        sender[19] = self.pick(&[1, 2, 3]);
+        sender
+    }
+
+    /// Who may upgrade the contract.
+    fn owner(&self, contract: &Hash) -> Option<Address> {
+        let owner = self.leaves.get(&path(contract, &[0, 4]))?;
+        (0..6)
+            .map(|number| {
+                let mut address = [number / 3; 20];
+                address[19] = number % 3 + 1;
+                address
+            })
+            .find(|address| sha3(&[b"L1_CALLER:", address])[..] == owner[..])
+    }
+
+    fn asset(&mut self) -> AssetId {
+        let mut asset = ZERO;
+        asset[31] = self.pick(&[0, 1, 2, 2, 2, 3]);
+        asset
+    }
+
+    fn contract(&mut self) -> Hash {
+        match self.random.below(20) {
+            0 => [0; 32],
+            1 => [9; 32],
+            _ => {
+                let contracts = self.contracts.clone();
+                self.pick(&contracts)
+            }
+        }
+    }
+
+    fn set(&mut self, path: Hash, value: Option<Vec<u8>>) {
+        match &value {
+            Some(value) => self.leaves.insert(path, value.clone()),
+            None => self.leaves.remove(&path),
+        };
+        self.patch.insert(path, value);
+    }
+
+    fn quota(&self, contract: &Hash) -> Option<(u64, u64)> {
+        let leaf: [u8; 16] = self
+            .leaves
+            .get(&path(contract, &[0, 5]))?
+            .clone()
+            .try_into()
+            .ok()?;
+        let both = u128::from_be_bytes(leaf);
+        Some(((both >> 64) as u64, both as u64))
+    }
+
+    fn set_quota(&mut self, contract: &Hash, purchased: u64, used: u64) {
+        let leaf = [purchased.to_be_bytes(), used.to_be_bytes()].concat();
+        self.set(path(contract, &[0, 5]), Some(leaf));
+    }
+
+    fn custody_path(contract: &Hash, asset: &AssetId) -> Hash {
+        path(contract, &[&[0, 6], &asset[..]].concat())
+    }
+
+    fn custody(&self, contract: &Hash, asset: &AssetId) -> U256 {
+        let leaf = self.leaves.get(&Self::custody_path(contract, asset));
+        leaf.and_then(|leaf| leaf.clone().try_into().ok())
+            .unwrap_or(ZERO)
+    }
+
+    /// Something near `value`, or anything.
+    fn near(&mut self, value: U256) -> U256 {
+        match self.random.below(12) {
+            0..=4 => value,
+            5 => step(value, true),
+            6 => step(value, false),
+            7 | 8 => half(value),
+            9 => ZERO,
+            10 => self.pick(&[number(1), number(1000), MAX, step(MAX, false), half(MAX)]),
+            _ => number(self.random.next().into()),
+        }
+    }
+
+    fn context(&mut self) -> Context {
+        self.index += 1 + self.random.below(3) as u64;
+        let mut config = DEFAULT;
+        if self.random.chance(12) {
+            let small = |random: &mut Random, max: usize| random.below(max) as u32;
+            match self.random.below(10) {
+                0 => config.max_state_value_size = 31 + small(&mut self.random, 70),
+                1 => config.max_events_per_execution = small(&mut self.random, 4) as u16,
+                2 => config.max_event_data_size = small(&mut self.random, 40),
+                3 => config.max_topics_per_event = small(&mut self.random, 4) as u8,
+                4 => config.max_outbox_per_execution = small(&mut self.random, 4) as u16,
+                5 => config.max_return_data = small(&mut self.random, 80),
+                6 => config.max_execution_result = 100 + small(&mut self.random, 600),
+                7 => config.max_input_gas = self.pick(&[u64::MAX, 1 << 63, 1_000_000, 60_000]),
+                8 => config.max_call_payload = small(&mut self.random, 900),
+                _ => config.max_chunked_payload = small(&mut self.random, 1200),
+            }
+        }
+        Context {
+            input_index: self.index,
+            momentum_height: self.random.next() >> 40,
+            momentum_time: self.random.next() >> 30,
+            momentum_hash: sha3(&[&self.index.to_be_bytes()]),
+            sender: self.sender(),
+            config,
+            source_data: Vec::new(),
+        }
+    }
+
+    fn head(&mut self, kind: u8) -> Vec<u8> {
+        let mut head = vec![kind];
+        head.extend(self.bytes(32));
+        head
+    }
+
+    /// A call with everything in one message.
+    fn plain(
+        &mut self,
+        contract: &Hash,
+        limit: u64,
+        deposit: (AssetId, U256),
+        data: &[u8],
+    ) -> Vec<u8> {
+        let kind = u8::from(data.is_empty() && self.random.chance(50));
+        let mut out = self.head(kind);
+        out.extend(contract);
+        out.extend(limit.to_be_bytes());
+        out.extend([deposit.0, deposit.1].concat());
+        if kind == 0 {
+            out.extend(sized(data));
+        }
+        out
+    }
+
+    /// A call whose payload came in chunks. Now and then its size, its hash or
+    /// the hash of its chunks is another one.
+    fn chunked(&mut self, contract: &Hash, limit: u64, data: &[u8]) -> Vec<u8> {
+        let mut out = self.head(8);
+        out.extend(contract);
+        out.extend(limit.to_be_bytes());
+        let wrong = self.random.below(60);
+        out.extend(if wrong == 0 { [7; 32] } else { sha3(&[data]) });
+        out.extend((data.len() as u64 + u64::from(wrong == 1)).to_be_bytes());
+        out.extend(if wrong == 2 {
+            [7; 32]
+        } else {
+            chunks_hash(data)
+        });
+        out
+    }
+
+    fn local_key(&mut self) -> Vec<u8> {
+        match self.random.below(24) {
+            0 => vec![0, self.random.below(8) as u8],
+            1 => vec![0, 1 + self.random.below(5) as u8, 0],
+            2 => Vec::new(),
+            3 => vec![7; 32],
+            4 => vec![7; 33],
+            _ => vec![b'k', self.random.below(9) as u8],
+        }
+    }
+
+    fn value(&mut self) -> Option<Vec<u8>> {
+        let len = match self.random.below(16) {
+            0..=3 => return None,
+            4 => 0,
+            5 => self.pick(&[1, 31, 32, 33, 64, 65]),
+            6 => self.random.below(1500),
+            _ => self.random.below(80),
+        };
+        Some(self.bytes(len))
+    }
+
+    /// The blob of a contract that did something, right or not quite.
+    fn effects(&mut self, contract: &Hash, index: u64, deposit: (AssetId, U256)) -> Vec<u8> {
+        let mut out = vec![0, 1];
+        let index = if self.random.chance(1) {
+            index + 1
+        } else {
+            index
+        };
+        out.extend(index.to_be_bytes());
+
+        let writes = self.random.below(6);
+        out.extend((writes as u32).to_be_bytes());
+        for _ in 0..writes {
+            out.extend(sized(&self.local_key()));
+            match self.value() {
+                Some(value) => out.extend(sized(&value)),
+                None => out.extend([0xFF; 4]),
+            }
+        }
+
+        let owner = |random: &mut Random| if random.chance(1) { [9; 32] } else { *contract };
+        let events = self.pick(&[0, 0, 1, 2, 3]);
+        out.extend((events as u32).to_be_bytes());
+        for at in 0..events {
+            out.extend(owner(&mut self.random));
+            out.extend(index.to_be_bytes());
+            out.extend((at as u32 + u32::from(self.random.chance(1))).to_be_bytes());
+            let topics = if self.random.chance(2) {
+                5
+            } else {
+                self.random.below(5)
+            };
+            out.extend((topics as u32).to_be_bytes());
+            out.extend(self.bytes(32 * topics));
+            let len = if self.random.chance(3) {
+                self.pick(&[1023, 1024, 1025])
+            } else {
+                self.random.below(70)
+            };
+            let data = self.bytes(len);
+            out.extend(sized(&data));
+        }
+
+        let mut claimed = if self.random.chance(60) {
+            deposit.1
+        } else {
+            self.near(deposit.1)
+        };
+        // The refund leaves in the asset of a withdrawal, and both together are
+        // the most an input can move, or one unit more.
+        let full = (deposit.1 != ZERO && self.random.chance(3)).then(|| {
+            claimed = ZERO;
+            self.set(Self::custody_path(contract, &deposit.0), Some(MAX.to_vec()));
+            self.caps.insert(deposit.0, MAX);
+            let rest = deposit.1.map(|byte| !byte);
+            if self.random.chance(50) {
+                rest
+            } else {
+                step(rest, true)
+            }
+        });
+        let messages = match self.random.below(20) {
+            _ if full.is_some() => 1,
+            0 => 15 + self.random.below(3),
+            1 => 31 + self.random.below(3),
+            2..=8 => 1 + self.random.below(4),
+            _ => 0,
+        };
+        // The messages of a long list take one unit each, of assets the contract
+        // holds, so that the list can pass: up to 17 assets, or 33 messages.
+        let long = messages > 4;
+        if long && self.random.chance(80) {
+            self.hold_many(contract);
+        }
+        out.extend((messages as u32).to_be_bytes());
+        for at in 0..messages {
+            out.extend(owner(&mut self.random));
+            out.extend(index.to_be_bytes());
+            out.extend((at as u32 + u32::from(self.random.chance(1))).to_be_bytes());
+            let mut kind = self.random.below(20) / 3;
+            let mut asset = self.asset();
+            if long {
+                asset[31] = (at % if messages > 17 { 15 } else { 17 }) as u8 + 1;
+                if self.random.chance(98) {
+                    kind = 1;
+                }
+            }
+            let mut held = self.custody(contract, &asset);
+            if asset == deposit.0 && self.random.chance(80) {
+                held = add(held, claimed);
+            }
+            // What the contract does not hold it cannot send: mostly a delivery then.
+            if held == ZERO && !long && self.random.chance(85) {
+                kind = 0;
+            }
+            let mut amount = if long { number(1) } else { self.near(held) };
+            if let Some(full) = full {
+                (kind, asset, amount) = (4, deposit.0, full);
+            }
+            let mut payload = Vec::new();
+            match kind {
+                0 => {
+                    out.push(0);
+                    out.extend(self.bytes(32));
+                    let len = if self.random.chance(3) {
+                        self.pick(&[8191, 8192, 8193])
+                    } else {
+                        self.random.below(200)
+                    };
+                    payload = self.bytes(len);
+                }
+                1..=3 => {
+                    out.push(1);
+                    out.extend(self.sender());
+                    out.extend([asset, amount].concat());
+                }
+                4 | 5 => {
+                    out.push(2);
+                    out.extend([asset, amount].concat());
+                }
+                _ => {
+                    out.push(self.random.below(4) as u8);
+                    out.extend([asset, amount].concat());
+                }
+            }
+            if self.random.chance(1) {
+                payload = vec![1];
+            }
+            out.extend(sized(&payload));
+        }
+
+        let len = match self.random.below(20) {
+            0 => self.pick(&[4095, 4096, 4097]),
+            1 => self.random.below(3000),
+            _ => self.random.below(60),
+        };
+        let data = self.bytes(len);
+        out.extend(sized(&data));
+        out.extend(claimed);
+
+        if self.random.chance(5) {
+            match self.random.below(3) {
+                0 => out.push(0),
+                1 => drop(out.pop()),
+                _ => {
+                    let at = self.random.below(out.len());
+                    out[at] ^= 1 << self.random.below(8);
+                }
+            }
+        }
+        out
+    }
+
+    /// What the contract does before it returns.
+    fn script(&mut self, blob: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..self.pick(&[0, 0, 1, 2, 4]) {
+            let key = self.local_key();
+            let with_len = [&[key.len() as u8], &key[..]].concat();
+            match self.random.below(12) {
+                0..=4 => {
+                    out.push(1);
+                    out.extend(with_len);
+                }
+                5..=9 => {
+                    out.push(2);
+                    let at = self.pick(&[50_000, 50_000, 50_000, 65_536, 65_535, u32::MAX]);
+                    let len = self.pick(&[1500, 1500, 1500, 40, 0, 15_537, u32::MAX]);
+                    out.extend(at.to_le_bytes());
+                    out.extend(len.to_le_bytes());
+                    out.extend(with_len);
+                }
+                10 => {
+                    out.push(5);
+                    out.extend(self.bytes(2));
+                }
+                _ => out.extend([6, self.random.below(12) as u8]),
+            }
+        }
+        match self.random.below(40) {
+            0 => {
+                out.push(3);
+                out.extend(self.bytes(4));
+                let at = self.pick(&[0, 200, 65_536, 65_535, u32::MAX]);
+                let len = self.pick(&[0, 1, 32, 100, 4096, 4097, 200_000, u32::MAX]);
+                out.extend(at.to_le_bytes());
+                out.extend(len.to_le_bytes());
+            }
+            1 | 2 => {
+                // A read, then an abort that says what it gave.
+                let len: u32 = self.pick(&[0, 20, 40, 1500]);
+                out.push(2);
+                out.extend([50_000u32.to_le_bytes(), len.to_le_bytes()].concat());
+                out.extend([2, b'k', self.random.below(9) as u8]);
+                out.push(7);
+                out.extend(50_000u32.to_le_bytes());
+            }
+            3 => {
+                out.push(4);
+                // Refusals, then a pointer and a length: the longest blob, one
+                // byte more, the end of the memory and one byte behind it.
+                let page = 1 << 16;
+                let values = [
+                    i64::MIN,
+                    -1,
+                    -(1 << 32),
+                    page,
+                    page + 1,
+                    page << 32,
+                    (page + 1) << 32,
+                ];
+                let value = match self.random.below(8) {
+                    7 => self.random.next() as i64,
+                    at => values[at],
+                };
+                out.extend(value.to_le_bytes());
+            }
+            4 => out.push(9),
+            _ => {
+                out.push(0);
+                out.extend(blob);
+            }
+        }
+        out
+    }
+
+    fn deposit(&mut self) -> (AssetId, U256) {
+        if self.random.chance(45) {
+            return (ZERO, ZERO);
+        }
+        let amount = self.pick(&[
+            number(1),
+            number(7),
+            number(1000),
+            number(1 << 90),
+            MAX,
+            ZERO,
+        ]);
+        (self.asset(), amount)
+    }
+
+    fn call(&mut self) -> (&'static str, Case) {
+        let mut context = self.context();
+        let contract = self.contract();
+        let mut deposit = self.deposit();
+        let chunked = self.random.chance(15);
+        if chunked {
+            deposit = (ZERO, ZERO);
+        }
+        let mut data = if self.random.chance(10) {
+            Vec::new()
+        } else {
+            let blob = self.effects(&contract, context.input_index, deposit);
+            self.script(&blob)
+        };
+        if chunked && self.random.chance(2) {
+            // The frame fills the one page the contract starts with, or has one
+            // byte more.
+            data.resize(65_536 - 254 + self.random.below(2), 0);
+        }
+        let limit = match self.random.below(30) {
+            0 => self.random.next() >> self.random.below(64),
+            1 => self.random.below(120_000) as u64,
+            2 => context
+                .config
+                .max_input_gas
+                .wrapping_add(self.random.below(2) as u64),
+            _ => 10_000_000,
+        };
+        // Both forms are built from the same random numbers, so a limit can change.
+        let form = self.random.next();
+        let mut build = |generator: &mut Self, context: &mut Context, limit| {
+            let outer = std::mem::replace(&mut generator.random, Random(form));
+            let payload = if chunked && !data.is_empty() {
+                context.source_data = data.clone();
+                generator.chunked(&contract, limit, &data)
+            } else {
+                generator.plain(&contract, limit, deposit, &data)
+            };
+            generator.random = outer;
+            payload
+        };
+        let mut payload = build(self, &mut context, limit);
+
+        if self.random.chance(50) {
+            let trial = Case {
+                context: context.clone(),
+                payload: payload.clone(),
+            };
+            if let Ok((effects, _)) = self.run(&trial).0 {
+                self.tighten(&contract, &effects, &mut context, &mut payload, &mut build);
+            }
+        }
+        (
+            if chunked { "call in chunks" } else { "call" },
+            Case { context, payload },
+        )
+    }
+
+    /// Sets one bound to what the call needs, or to one less.
+    fn tighten(
+        &mut self,
+        contract: &Hash,
+        effects: &Effects,
+        context: &mut Context,
+        payload: &mut Vec<u8>,
+        build: &mut impl FnMut(&mut Self, &mut Context, u64) -> Vec<u8>,
+    ) {
+        let short = self.random.below(2);
+        match self.random.below(6) {
+            0 | 1 => {
+                let less = if self.random.chance(20) {
+                    self.random.below(30_000)
+                } else {
+                    short
+                };
+                *payload = build(self, context, effects.gas_used.saturating_sub(less as u64));
+            }
+            2 => {
+                let len = effects.result(0, [ZERO; 2]).len() - short;
+                context.config.max_execution_result = len as u32;
+            }
+            3 => {
+                let len = effects.return_data.len().saturating_sub(short);
+                context.config.max_return_data = len as u32;
+            }
+            _ => {
+                // The quota: what the contract would have after this call.
+                let growth: i64 = effects
+                    .writes
+                    .iter()
+                    .filter(|(path, value)| {
+                        let own = value.as_ref().or(self.leaves.get(path));
+                        *path != crate::path(contract, &[0, 5])
+                            && own.is_some_and(|_| !self.is_custody(contract, path))
+                    })
+                    .map(|(path, value)| {
+                        let size = |value: Option<&Vec<u8>>| {
+                            value.map_or(0, |value| 64 + value.len() as i64)
+                        };
+                        size(value.as_ref()) - size(self.leaves.get(path))
+                    })
+                    .sum();
+                if let Some((_, used)) = self.quota(contract)
+                    && effects.status == Status::Success
+                {
+                    let need = used.wrapping_add_signed(growth);
+                    self.set_quota(contract, need.wrapping_sub(short as u64), used);
+                }
+            }
+        }
+    }
+
+    fn is_custody(&self, contract: &Hash, path: &Hash) -> bool {
+        (0..40u8).any(|last| {
+            let mut asset = ZERO;
+            asset[31] = last;
+            Self::custody_path(contract, &asset) == *path
+        })
+    }
+
+    fn module(&mut self) -> Vec<u8> {
+        let mut module = self.script.clone();
+        match self.random.below(10) {
+            // Other code: another number of pages the memory starts with, or a
+            // number of the claim.
+            0..=5 => {
+                let variants = [
+                    ("1 8", "2 8"),
+                    ("1 8", "1 9"),
+                    ("1 8", "1 1"),
+                    ("1 8", "1 8"),
+                ];
+                let (from, to) = self.pick(&variants);
+                module = assemble(&SCRIPT.replace(from, to));
+            }
+            6 => {
+                let at = self.random.below(module.len());
+                module[at] = self.random.next() as u8;
+            }
+            7 => module.truncate(self.random.below(module.len())),
+            _ => {}
+        }
+        module
+    }
+
+    fn metadata(&mut self) -> Vec<u8> {
+        let owner = self.sender();
+        match self.random.below(20) {
+            0 => [&[0, 1, 0], &owner[..]].concat(),
+            1 => [&[0, 1, 1], &[0; 20][..]].concat(),
+            2 => [&[0, 2, 1], &owner[..]].concat(),
+            3 => [&[0, 1, 2], &owner[..]].concat(),
+            4 => [&[0, 1, 1], &owner[..], &[0]].concat(),
+            5..=8 => [&[0, 1, 0], &[0; 20][..]].concat(),
+            _ => [&[0, 1, 1], &owner[..]].concat(),
+        }
+    }
+
+    /// A call to `WASM_DEPLOYER`.
+    fn deployer(&mut self) -> (&'static str, Case) {
+        let mut context = self.context();
+        let op = self.pick(&[0, 0, 1, 1, 1, 2, 2, 2, 3]);
+        let contract = self.contract();
+        if let Some(owner) = self.owner(&contract)
+            && self.random.chance(75)
+        {
+            context.sender = owner;
+        }
+        let mut data = vec![op];
+        match op {
+            0 => {
+                data.extend(if self.random.chance(3) {
+                    contract
+                } else {
+                    ZERO
+                });
+                data.extend(sized(&self.metadata()));
+                data.extend(sized(&self.module()));
+            }
+            1 => {
+                data.extend(contract);
+                data.extend(sized(if self.random.chance(3) { &[1] } else { &[] }));
+                data.extend(sized(&self.module()));
+            }
+            _ => {
+                data.extend(contract);
+                let owner = if self.random.chance(8) {
+                    [0; 20]
+                } else {
+                    self.sender()
+                };
+                data.extend(sized(if self.random.chance(3) {
+                    &owner[1..]
+                } else {
+                    &owner
+                }));
+                data.extend(sized(if self.random.chance(3) { &[1] } else { &[] }));
+            }
+        }
+        if self.random.chance(2) {
+            data.push(0);
+        }
+        let target = sha3(&[DEPLOYER]);
+        let plain = self.random.chance(if op == 2 { 70 } else { 8 });
+        let payload = if plain {
+            let deposit = self.deposit();
+            self.plain(&target, 10_000_000, deposit, &data)
+        } else {
+            let payload = self.chunked(&target, 10_000_000, &data);
+            context.source_data = data;
+            payload
+        };
+        let name = ["deploy", "upgrade", "transfer", "no operation"][usize::from(op)];
+        (name, Case { context, payload })
+    }
+
+    fn storage(&mut self) -> (&'static str, Case) {
+        let context = self.context();
+        let contract = self.contract();
+        let mut payload = self.head(7);
+        payload.extend(contract);
+        let room = self
+            .quota(&contract)
+            .map_or(u64::MAX, |(purchased, _)| u64::MAX - purchased);
+        let bytes = match self.random.below(12) {
+            0 => room,
+            1 => room.wrapping_add(1),
+            2 => 0,
+            3 => self.random.next(),
+            _ => self.random.below(3000) as u64,
+        };
+        payload.extend(bytes.to_be_bytes());
+        ("buy storage", Case { context, payload })
+    }
+
+    /// Kinds the domain does not serve, and encodings that are not canonical.
+    fn odd(&mut self) -> (&'static str, Case) {
+        let mut context = self.context();
+        if self.random.chance(50) {
+            let kind = self.pick(&[2, 3, 4, 5, 6, 9, 255]);
+            let mut payload = self.head(kind);
+            let tail = self.random.below(40);
+            payload.extend(self.bytes(tail));
+            if self.random.chance(20) {
+                context.source_data = vec![1];
+            }
+            return ("unknown kind", Case { context, payload });
+        }
+        let (_, mut case) = match self.random.below(3) {
+            0 => self.storage(),
+            1 => self.deployer(),
+            _ => self.call(),
+        };
+        match self.random.below(5) {
+            0 => case.payload.push(0),
+            1 => case.payload.truncate(self.random.below(case.payload.len())),
+            2 => case.context.source_data = self.pick(&[vec![], vec![1]]),
+            _ => {
+                let at = self.random.below(case.payload.len().min(150));
+                case.payload[at] ^= 1 << self.random.below(8);
+            }
+        }
+        ("not canonical", case)
+    }
+
+    /// Changes a leaf no input can change that way.
+    fn disturb(&mut self) {
+        let contract = self.contract();
+        let asset = self.asset();
+        match self.random.below(10) {
+            0 => {
+                let local = self.random.below(5) as u8 + 1;
+                let len = self.pick(&[0, 1, 15, 16, 17, 31, 33]);
+                let value = self.bytes(len);
+                self.set(path(&contract, &[0, local]), Some(value));
+            }
+            1 => {
+                let len = self.pick(&[0, 31, 33]);
+                let value = self.bytes(len);
+                self.set(Self::custody_path(&contract, &asset), Some(value));
+            }
+            2 => self.set_quota(&contract, u64::MAX, u64::MAX - 100),
+            3 => self.set_quota(&contract, 1000, 0),
+            4 => self.set(path(&contract, &[0, 5]), None),
+            5 => {
+                // Less than it uses: it may shrink, and not grow.
+                if let Some((_, used)) = self.quota(&contract) {
+                    self.set_quota(&contract, used / 2, used);
+                }
+            }
+            _ => {
+                let balance = self.pick(&[number(1), number(5000), MAX, step(MAX, false)]);
+                self.set(
+                    Self::custody_path(&contract, &asset),
+                    Some(balance.to_vec()),
+                );
+            }
+        }
+    }
+
+    fn hold_many(&mut self, contract: &Hash) {
+        for last in 1..=17 {
+            let mut asset = ZERO;
+            asset[31] = last;
+            self.set(
+                Self::custody_path(contract, &asset),
+                Some(number(3).to_vec()),
+            );
+        }
+    }
+
+    fn caps(&mut self) {
+        self.caps.clear();
+        for last in 0..40 {
+            let mut asset = ZERO;
+            asset[31] = last;
+            if self.random.chance(90) {
+                let cap = if last > 3 {
+                    MAX
+                } else {
+                    self.pick(&[MAX, MAX, MAX, number(1000), number(1)])
+                };
+                self.caps.insert(asset, cap);
+            }
+        }
+    }
+
+    fn run(&mut self, case: &Case) -> (Result<(Effects, Hash), Halt>, Observed) {
+        let mut state = Observed::new(Rc::new(self.leaves.clone()));
+        let result = self
+            .runtime
+            .apply(&mut state, &case.context, &self.caps, &case.payload);
+        (result, state)
+    }
+
+    /// Runs an input and writes it with what came out.
+    fn write(&mut self, first: bool, name: &'static str, case: &Case, out: &mut impl Write) {
+        let patch: Vec<String> = std::mem::take(&mut self.patch)
+            .into_iter()
+            .map(|(path, value)| match value {
+                Some(value) => format!("\"{}\":\"{}\"", hex(&path), hex(&value)),
+                None => format!("\"{}\":null", hex(&path)),
+            })
+            .collect();
+        let caps: Vec<String> = self
+            .caps
+            .iter()
+            .map(|(asset, cap)| format!("\"{}\":\"{}\"", hex(asset), hex(cap)))
+            .collect();
+        let (result, state) = self.run(case);
+        let batch = case.context.input_index / 7;
+        let (label, expected) = match result {
+            Err(halt) => (format!("halt: {}", halt.0), "\"halt\":true".to_owned()),
+            Ok((effects, input_hash)) => {
+                let index = case.context.input_index;
+                let mut witness: BTreeMap<Hash, bool> = state.seen().clone();
+                for (path, _) in &effects.writes {
+                    witness.entry(*path).or_insert(false);
+                }
+                let witness: Vec<String> = witness
+                    .iter()
+                    .map(|(path, read)| {
+                        let form = if !self.leaves.contains_key(path) {
+                            0
+                        } else if *read {
+                            1
+                        } else {
+                            2
+                        };
+                        format!("\"{}\":{form}", hex(path))
+                    })
+                    .collect();
+                let before = state_root(&self.leaves);
+                for (path, value) in &effects.writes {
+                    match value {
+                        Some(value) => self.leaves.insert(*path, value.clone()),
+                        None => self.leaves.remove(path),
+                    };
+                }
+                let after = state_root(&self.leaves);
+                if name == "deploy" && effects.status == Status::Success {
+                    self.contracts.push(effects.contract);
+                }
+                let expected = format!(
+                    "\"receipt\":\"{}\",\"result\":\"{}\",\"witness\":{{{}}}",
+                    hex(&receipt(index, &input_hash, batch, &effects)),
+                    hex(&effects.result(index, [before, after])),
+                    witness.join(","),
+                );
+                (format!("{:?}", effects.status), expected)
+            }
+        };
+        *self.counts.entry((name, label)).or_default() += 1;
+
+        let Context {
+            input_index,
+            momentum_height,
+            momentum_time,
+            momentum_hash,
+            sender,
+            config,
+            source_data,
+        } = &case.context;
+        let config = [
+            config.max_call_payload.into(),
+            config.max_input_gas,
+            config.max_return_data.into(),
+            config.max_execution_result.into(),
+            config.max_state_value_size.into(),
+            config.max_events_per_execution.into(),
+            config.max_event_data_size.into(),
+            config.max_topics_per_event.into(),
+            config.max_outbox_per_execution.into(),
+            config.max_chunked_payload.into(),
+        ];
+        writeln!(
+            out,
+            "{{\"first\":{first},\"set\":{{{}}},\"caps\":{{{}}},\"index\":{input_index},\"batch\":{batch},\
+             \"height\":{momentum_height},\"time\":{momentum_time},\"hash\":\"{}\",\"sender\":\"{}\",\
+             \"config\":{config:?},\"source\":\"{}\",\"payload\":\"{}\",{expected}}}",
+            patch.join(","),
+            caps.join(","),
+            hex(momentum_hash),
+            hex(sender),
+            hex(source_data),
+            hex(&case.payload),
+        )
+        .expect("write a case");
+    }
+
+    fn world(&mut self, world: u64, out: &mut impl Write) {
+        self.random = Random(world);
+        self.leaves.clear();
+        self.patch.clear();
+        self.contracts.clear();
+        self.index = self.random.next() >> 20;
+        self.caps();
+
+        // Two contracts: one that never changes, one with an owner.
+        for policy in [0, 1] {
+            let mut context = self.context();
+            context.config = DEFAULT;
+            let sender = context.sender;
+            let owner = if policy == 0 { [0; 20] } else { sender };
+            let data = [
+                vec![0; 33],
+                sized(&[&[0, 1, policy], &owner[..]].concat()),
+                sized(&self.script.clone()),
+            ]
+            .concat();
+            let target = sha3(&[DEPLOYER]);
+            let mut payload = self.head(8);
+            payload.extend(target);
+            payload.extend(0u64.to_be_bytes());
+            payload.extend(sha3(&[&data]));
+            payload.extend((data.len() as u64).to_be_bytes());
+            payload.extend(chunks_hash(&data));
+            context.source_data = data;
+            let index = context.input_index.to_be_bytes();
+            let contract = sha3(&[&sender, &index, &self.chain_id]);
+            if self.random.chance(85) {
+                self.set_quota(&contract, 20_000, 0);
+            }
+            self.write(policy == 0, "deploy", &Case { context, payload }, out);
+            assert_eq!(self.contracts.last(), Some(&contract));
+        }
+
+        // No deployment gives a contract the id 0. A state could still hold one.
+        if self.random.chance(30) {
+            for local in [1, 2] {
+                let leaf = self
+                    .leaves
+                    .get(&path(&self.contracts[0], &[0, local]))
+                    .cloned();
+                self.set(path(&[0; 32], &[0, local]), leaf);
+            }
+            self.set_quota(&[0; 32], 20_000, 0);
+        }
+
+        for _ in 0..self.random.below(24) {
+            if self.random.chance(15) {
+                self.disturb();
+            }
+            if self.random.chance(10) {
+                self.caps();
+            }
+            let (name, case) = match self.random.below(100) {
+                0..=71 => self.call(),
+                72..=85 => self.deployer(),
+                86..=92 => self.storage(),
+                _ => self.odd(),
+            };
+            self.write(false, name, &case, out);
+        }
+    }
+}
+
+fn add(a: U256, b: U256) -> U256 {
+    let (mut sum, mut carry) = (ZERO, 0);
+    for at in (0..32).rev() {
+        let digit = u16::from(a[at]) + u16::from(b[at]) + carry;
+        sum[at] = digit as u8;
+        carry = digit >> 8;
+    }
+    sum
+}
+
+fn main() {
+    let args: Vec<u64> = env::args()
+        .skip(1)
+        .map(|arg| arg.parse().expect("a number"))
+        .collect();
+    let [first, worlds] = args[..] else {
+        eprintln!("cases <first world> <number of worlds>");
+        std::process::exit(2);
+    };
+    let mut generator = Generator {
+        random: Random(0),
+        runtime: Runtime::new("testnet"),
+        script: assemble(SCRIPT),
+        leaves: Leaves::new(),
+        patch: BTreeMap::new(),
+        caps: BTreeMap::new(),
+        contracts: Vec::new(),
+        index: 0,
+        chain_id: sha3(&[b"ZENON_WASM_L2:testnet"]),
+        counts: BTreeMap::new(),
+    };
+    let mut out = BufWriter::with_capacity(1 << 20, stdout().lock());
+    for world in first..first + worlds {
+        generator.world(world, &mut out);
+    }
+    out.flush().expect("write the cases");
+    let total: u64 = generator.counts.values().sum();
+    eprintln!("{total} inputs in {worlds} worlds");
+    for ((name, label), count) in &generator.counts {
+        eprintln!("{count:>9}  {name}: {label}");
+    }
+}

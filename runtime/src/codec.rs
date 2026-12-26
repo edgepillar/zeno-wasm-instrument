@@ -1,0 +1,471 @@
+//! The canonical encodings an input passes through. Follows `internal/codec`.
+//!
+//! A decoder here says only that bytes are malformed. Every place that reads
+//! them has one outcome for that, whatever is wrong with them.
+
+use crate::{
+    commit::sha3,
+    u256::{U256, ZERO},
+};
+
+pub type Hash = [u8; 32];
+pub type Address = [u8; 20];
+/// 22 zero bytes, then the 10 bytes of the token standard.
+pub type AssetId = [u8; 32];
+/// Where a value lies in the state tree.
+pub type Path = Hash;
+/// A change of one leaf. `None` deletes it.
+pub type Write = (Path, Option<Vec<u8>>);
+
+const VERSION: u16 = 1;
+pub(crate) const MAX_STATE_KEY_SIZE: u32 = 32;
+const MAX_OUTBOX_PAYLOAD_SIZE: u32 = 8 << 10;
+/// The length that marks a deleted value.
+const DELETED: u32 = u32::MAX;
+const MAX_CHUNK_DATA: usize = 15_360;
+
+/// The bounds a domain's inputs and results have. Follows `RuntimeConfig`.
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeConfig {
+    pub max_call_payload: u32,
+    pub max_input_gas: u64,
+    pub max_return_data: u32,
+    pub max_execution_result: u32,
+    pub max_state_value_size: u32,
+    pub max_events_per_execution: u16,
+    pub max_event_data_size: u32,
+    pub max_topics_per_event: u8,
+    pub max_outbox_per_execution: u16,
+    pub max_chunked_payload: u32,
+}
+
+/// The bytes are not a canonical encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
+type Result<T> = core::result::Result<T, Malformed>;
+
+fn ensure(holds: bool) -> Result<()> {
+    if holds { Ok(()) } else { Err(Malformed) }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(len).ok_or(Malformed)?;
+        self.0 = rest;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("take gives N bytes"))
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        self.array().map(u8::from_be_bytes)
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        self.array().map(u32::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+
+    fn bytes(&mut self, max: u32) -> Result<&'a [u8]> {
+        let len = self.u32()?;
+        ensure(len <= max)?;
+        self.take(len as usize)
+    }
+
+    fn asset(&mut self) -> Result<AssetId> {
+        let asset: AssetId = self.array()?;
+        ensure(asset[..22] == [0; 22])?;
+        Ok(asset)
+    }
+
+    /// A list of at most `max` elements of at least `size` bytes each. The size
+    /// is checked first, so a count no input can hold allocates nothing.
+    fn list<T>(
+        &mut self,
+        max: u32,
+        size: u64,
+        mut element: impl FnMut(&mut Self, u32) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let count = self.u32()?;
+        ensure(count <= max && u64::from(count) * size <= self.0.len() as u64)?;
+        (0..count).map(|index| element(self, index)).collect()
+    }
+
+    fn end(&self) -> Result<()> {
+        ensure(self.0.is_empty())
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u32).to_be_bytes());
+    out.extend(bytes);
+}
+
+/// One entry of the event log.
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub contract: Hash,
+    pub input_index: u64,
+    pub index: u32,
+    pub topics: Vec<Hash>,
+    pub data: Vec<u8>,
+}
+
+impl Event {
+    fn decode(reader: &mut Reader<'_>, config: &RuntimeConfig) -> Result<Self> {
+        Ok(Self {
+            contract: reader.array()?,
+            input_index: reader.u64()?,
+            index: reader.u32()?,
+            topics: reader.list(config.max_topics_per_event.into(), 32, |reader, _| {
+                reader.array()
+            })?,
+            data: reader.bytes(config.max_event_data_size)?.to_vec(),
+        })
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = self.contract.to_vec();
+        out.extend(self.input_index.to_be_bytes());
+        out.extend(self.index.to_be_bytes());
+        out.extend((self.topics.len() as u32).to_be_bytes());
+        out.extend(self.topics.concat());
+        put_bytes(&mut out, &self.data);
+        out
+    }
+}
+
+/// Where an outbox message goes.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Delivery {
+        contract: Hash,
+    },
+    Withdrawal {
+        recipient: Address,
+        asset: AssetId,
+        amount: U256,
+    },
+    Burn {
+        asset: AssetId,
+        amount: U256,
+    },
+}
+
+/// A message to L1 or to another domain.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub source: Hash,
+    pub input_index: u64,
+    pub index: u32,
+    pub target: Target,
+    pub payload: Vec<u8>,
+}
+
+impl Message {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let (source, input_index, index) = (reader.array()?, reader.u64()?, reader.u32()?);
+        let target = match reader.u8()? {
+            0 => Target::Delivery {
+                contract: reader.array()?,
+            },
+            1 => Target::Withdrawal {
+                recipient: reader.array()?,
+                asset: reader.asset()?,
+                amount: reader.array()?,
+            },
+            2 => Target::Burn {
+                asset: reader.asset()?,
+                amount: reader.array()?,
+            },
+            _ => return Err(Malformed),
+        };
+        let payload = reader.bytes(MAX_OUTBOX_PAYLOAD_SIZE)?.to_vec();
+        ensure(payload.is_empty() || matches!(target, Target::Delivery { .. }))?;
+        Ok(Self {
+            source,
+            input_index,
+            index,
+            target,
+            payload,
+        })
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = self.source.to_vec();
+        out.extend(self.input_index.to_be_bytes());
+        out.extend(self.index.to_be_bytes());
+        match &self.target {
+            Target::Delivery { contract } => {
+                out.push(0);
+                out.extend(contract);
+            }
+            Target::Withdrawal {
+                recipient,
+                asset,
+                amount,
+            } => {
+                out.push(1);
+                out.extend(recipient);
+                out.extend([*asset, *amount].concat());
+            }
+            Target::Burn { asset, amount } => {
+                out.push(2);
+                out.extend([*asset, *amount].concat());
+            }
+        }
+        put_bytes(&mut out, &self.payload);
+        out
+    }
+}
+
+/// What a contract returns: everything it computed. A value of `None` deletes.
+pub(crate) struct ContractEffects {
+    pub(crate) input_index: u64,
+    /// By local key, in the contract's order.
+    pub(crate) writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) events: Vec<Event>,
+    pub(crate) outbox: Vec<Message>,
+    pub(crate) return_data: Vec<u8>,
+    pub(crate) claimed: U256,
+}
+
+impl ContractEffects {
+    pub(crate) fn decode(bytes: &[u8], config: &RuntimeConfig) -> Result<Self> {
+        let mut reader = Reader(bytes);
+        ensure(reader.u16()? == VERSION)?;
+        let input_index = reader.u64()?;
+        let writes = reader.list(u32::MAX, 4 + 4, |reader, _| {
+            let key = reader.bytes(MAX_STATE_KEY_SIZE)?.to_vec();
+            let value = match reader.u32()? {
+                DELETED => None,
+                len => {
+                    ensure(len <= config.max_state_value_size)?;
+                    Some(reader.take(len as usize)?.to_vec())
+                }
+            };
+            Ok((key, value))
+        })?;
+        let events = reader.list(
+            config.max_events_per_execution.into(),
+            32 + 8 + 4 + 4 + 4,
+            |reader, index| {
+                let event = Event::decode(reader, config)?;
+                ensure(event.index == index && event.input_index == input_index)?;
+                Ok(event)
+            },
+        )?;
+        let outbox = reader.list(
+            config.max_outbox_per_execution.into(),
+            32 + 8 + 4 + 1 + 32 + 4,
+            |reader, index| {
+                let message = Message::decode(reader)?;
+                ensure(message.index == index && message.input_index == input_index)?;
+                Ok(message)
+            },
+        )?;
+        let effects = Self {
+            input_index,
+            writes,
+            events,
+            outbox,
+            // Longer than max_return_data is not malformed: step 7 has its own
+            // status for it.
+            return_data: reader.bytes(u32::MAX)?.to_vec(),
+            claimed: reader.array()?,
+        };
+        reader.end()?;
+        Ok(effects)
+    }
+}
+
+/// The list of writes by path, as a receipt's hash and an `ExecutionResult` hold it.
+pub(crate) fn encode_writes(writes: &[Write]) -> Vec<u8> {
+    let mut out = (writes.len() as u32).to_be_bytes().to_vec();
+    for (path, value) in writes {
+        out.extend(path);
+        match value {
+            Some(value) => put_bytes(&mut out, value),
+            None => out.extend(DELETED.to_be_bytes()),
+        }
+    }
+    out
+}
+
+/// The canonical result of one input. The roots are the state's before and after it.
+pub fn execution_result(
+    input_index: u64,
+    [before, after]: [Hash; 2],
+    writes: &[Write],
+    events: &[Event],
+    outbox: &[Message],
+    return_data: &[u8],
+    claimed: &U256,
+) -> Vec<u8> {
+    let mut out = VERSION.to_be_bytes().to_vec();
+    out.extend(input_index.to_be_bytes());
+    out.extend([before, after].concat());
+    out.extend(encode_writes(writes));
+    out.extend((events.len() as u32).to_be_bytes());
+    out.extend(events.iter().flat_map(Event::encode));
+    out.extend((outbox.len() as u32).to_be_bytes());
+    out.extend(outbox.iter().flat_map(Message::encode));
+    put_bytes(&mut out, return_data);
+    out.extend(claimed);
+    out
+}
+
+/// A call as kinds 0, 1 and 8 carry it. A deposit is a call without a payload.
+#[derive(Clone, Debug)]
+pub(crate) struct Call {
+    pub(crate) contract: Hash,
+    pub(crate) plasma_limit: u64,
+    pub(crate) asset: AssetId,
+    pub(crate) amount: U256,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// What an input asks for.
+#[derive(Clone, Debug)]
+pub(crate) enum Input {
+    Call(Call),
+    BuyStorage {
+        contract: Hash,
+        bytes: u64,
+    },
+    /// The payload came in chunks. The call has it once it was checked.
+    Chunked {
+        call: Call,
+        payload_hash: Hash,
+        total_size: u64,
+        chunks_hash: Hash,
+    },
+    /// A kind this domain does not serve. What follows its source hash has no
+    /// meaning and no part in the input's hash.
+    Unsupported,
+}
+
+impl Input {
+    /// `Err` is a fault of whoever wrote the encoding, never a status.
+    pub(crate) fn decode(bytes: &[u8], config: &RuntimeConfig) -> Result<Self> {
+        let mut reader = Reader(bytes);
+        let kind = reader.u8()?;
+        reader.take(32)?;
+        let input = match kind {
+            0 | 1 => Self::Call(Call {
+                contract: reader.array()?,
+                plasma_limit: reader.u64()?,
+                asset: reader.asset()?,
+                amount: reader.array()?,
+                payload: if kind == 0 {
+                    reader.bytes(config.max_call_payload)?.to_vec()
+                } else {
+                    Vec::new()
+                },
+            }),
+            7 => {
+                let (contract, bytes) = (reader.array()?, reader.u64()?);
+                ensure(bytes != 0)?;
+                Self::BuyStorage { contract, bytes }
+            }
+            8 => {
+                let call = Call {
+                    contract: reader.array()?,
+                    plasma_limit: reader.u64()?,
+                    asset: ZERO,
+                    amount: ZERO,
+                    payload: Vec::new(),
+                };
+                let (payload_hash, total_size) = (reader.array()?, reader.u64()?);
+                ensure(total_size <= config.max_chunked_payload.into())?;
+                Self::Chunked {
+                    call,
+                    payload_hash,
+                    total_size,
+                    chunks_hash: reader.array()?,
+                }
+            }
+            _ => return Ok(Self::Unsupported),
+        };
+        reader.end()?;
+        Ok(input)
+    }
+}
+
+/// The hash of an input in its receipt.
+pub(crate) fn input_hash(input: &Input, bytes: &[u8]) -> Hash {
+    match input {
+        Input::Unsupported => sha3(&[&bytes[..33]]),
+        _ => sha3(&[bytes]),
+    }
+}
+
+/// What Settlement stores of the chunks a payload arrived in.
+pub fn chunks_hash(payload: &[u8]) -> Hash {
+    let hashes: Vec<Hash> = payload
+        .chunks(MAX_CHUNK_DATA)
+        .map(|chunk| sha3(&[chunk]))
+        .collect();
+    sha3(&[hashes.as_flattened()])
+}
+
+/// The payload of a call to `WASM_DEPLOYER`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeployerCall<'a> {
+    Deploy {
+        metadata: &'a [u8],
+        module: &'a [u8],
+    },
+    Upgrade {
+        contract: Hash,
+        module: &'a [u8],
+    },
+    TransferOwnership {
+        contract: Hash,
+        owner: Address,
+    },
+}
+
+impl<'a> DeployerCall<'a> {
+    pub(crate) fn decode(bytes: &'a [u8]) -> Result<Self> {
+        let mut reader = Reader(bytes);
+        let op = reader.u8()?;
+        let contract: Hash = reader.array()?;
+        let (metadata, module) = (reader.bytes(u32::MAX)?, reader.bytes(u32::MAX)?);
+        reader.end()?;
+        match op {
+            0 if contract == ZERO => Ok(Self::Deploy { metadata, module }),
+            1 if metadata.is_empty() => Ok(Self::Upgrade { contract, module }),
+            2 if module.is_empty() => Ok(Self::TransferOwnership {
+                contract,
+                owner: metadata.try_into().map_err(|_| Malformed)?,
+            }),
+            _ => Err(Malformed),
+        }
+    }
+}
+
+/// The owner a deployment names, or `None` for a contract that never changes.
+pub(crate) fn owner_of(metadata: &[u8]) -> Result<Option<Address>> {
+    let mut reader = Reader(metadata);
+    ensure(reader.u16()? == VERSION)?;
+    let (policy, owner) = (reader.u8()?, reader.array()?);
+    reader.end()?;
+    match (policy, owner == [0; 20]) {
+        (0, true) => Ok(None),
+        (1, false) => Ok(Some(owner)),
+        _ => Err(Malformed),
+    }
+}

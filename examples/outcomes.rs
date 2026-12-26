@@ -11,14 +11,13 @@
 
 #[path = "corpus/mod.rs"]
 mod corpus;
-#[path = "engine/mod.rs"]
-mod engine;
 
 use std::{collections::BTreeMap, env, fs, process::exit, thread};
 
 use corpus::read_bases;
 use sha3::{Digest, Sha3_256};
 use zeno_wasm_instrument::{Reject, derive};
+use zeno_wasm_runtime::engine;
 
 const RECORD: usize = 33;
 

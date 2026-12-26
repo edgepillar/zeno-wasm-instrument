@@ -1,0 +1,17 @@
+[package]
+name = "zeno-wasm-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "What zeno-executor 0.1.1 does with one input of the WASM domain, in Rust"
+publish = false
+
+[dependencies]
+sha3 = "=0.10.8"
+wasmi = { version = "=2.0.6", default-features = false, features = [
+    "std", "validate", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections",
+] }
+zeno-wasm-instrument = { path = ".." }
+
+[dev-dependencies]
+serde_json = "=1.0.157"
+wat = "1"

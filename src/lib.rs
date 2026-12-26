@@ -18,11 +18,13 @@ mod frame;
 mod gas;
 mod instrument;
 mod reader;
+mod shape;
 mod validate;
 
 use alloc::vec::Vec;
 
 pub use error::Reject;
+pub use shape::Shape;
 pub use validate::{Module, validate};
 
 /// Derives a deployed module as the executor does: Zeno's own validator, the
