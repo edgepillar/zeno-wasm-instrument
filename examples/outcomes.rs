@@ -5,10 +5,8 @@
 //! ```text
 //! outcomes bases <execution-conformance-v1.json> <generated> <bases file>
 //! outcomes edges <with unknown operands> <bases file>
-//! outcomes refused-by-wasmi <bases file>
 //! outcomes run <bases file> <mutants> <outcomes file>
 //! outcomes compare <bases file> <outcomes of Rust> <outcomes of Go>
-//! outcomes refused <outcomes of Rust> <outcomes of Go>
 //! ```
 
 #[path = "corpus/mod.rs"]
@@ -61,22 +59,6 @@ fn name(code: u8) -> &'static str {
             .get(usize::from(code) - 1)
             .map_or("a reason not in the list", |(_, name)| name),
     }
-}
-
-/// Whether every module is refused by the engine in Rust and deployed in Go.
-fn refused(rust: &str, go: &str) {
-    let (rust, go) = (fs::read(rust).unwrap(), fs::read(go).unwrap());
-    assert!(!rust.is_empty() && rust.len() == go.len());
-    let mut as_known = true;
-    for (left, right) in rust.chunks(RECORD).zip(go.chunks(RECORD)) {
-        let (left, right) = (name(left[0]), name(right[0]));
-        println!("refused by wasmi: Rust {left}, Go {right}");
-        as_known &= (left, right) == ("EngineCompile", "deployed");
-    }
-    if !as_known {
-        println!("the two known differences are not what the README says any more");
-    }
-    exit(i32::from(!as_known));
 }
 
 fn run(bases: &str, mutants: usize, out: &str) {
@@ -163,10 +145,8 @@ fn main() {
             let unknown = (0..unknown.parse().unwrap()).map(corpus::unknown);
             write_bases(corpus::edges().into_iter().chain(unknown), out);
         }
-        ["refused-by-wasmi", out] => write_bases(corpus::refused_by_wasmi().into_iter(), out),
         ["run", bases, mutants, out] => run(bases, mutants.parse().unwrap(), out),
         ["compare", bases, rust, go] => compare(bases, rust, go),
-        ["refused", rust, go] => refused(rust, go),
         _ => {
             eprintln!("see the head of examples/outcomes.rs for the commands");
             exit(2);

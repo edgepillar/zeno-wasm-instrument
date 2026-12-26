@@ -39,7 +39,7 @@ var runLimits = module.Limits{
 	MaxCodeSize: 256 << 10, MaxMemoryPages: maxMemoryPages, MaxLocalsPerFunction: 8192,
 	MaxTotalLocals: 1 << 20, MaxTableEntries: 10000, MaxTotalParams: 1 << 16, MaxGlobals: 1024,
 	MaxDataSegments: 1024, MaxFunctions: 8192, MaxTotalElementEntries: 16384, MaxTypeCount: 1024,
-	MaxTypeParams: 1000, MaxExportNameLength: 256,
+	MaxTypeParams: 1000, MaxExportNameLength: 256, MaxExports: 512, MaxBrTableTargets: 1 << 16,
 }
 
 func TestRuns(t *testing.T) {

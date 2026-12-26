@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Compares this crate with zeno-executor: the outcome of the deployment pipeline
-# on every module of three corpora, and what calls of the first one do on both
+# on every module of two corpora, and what calls of the first one do on both
 # engines.
 #
-#   ZENO_EXECUTOR=<checkout at f229340> ZENO_DOCS=<checkout> \
+#   ZENO_EXECUTOR=<checkout> ZENO_DOCS=<directory with wasm-vm> \
 #     ./check.sh [mutants] [generated] [with unknown operands]
 #
 # go-zenon has to stand where the executor's go.mod looks for it. The checkouts
@@ -35,7 +35,6 @@ PY
 
 "$examples/outcomes" bases "$vectors" "$generated" "$work/bases"
 "$examples/outcomes" edges "$unknown" "$work/edges"
-"$examples/outcomes" refused-by-wasmi "$work/refused"
 
 go_test() {
   (cd "$executor" && go test -count=1 -timeout 60m -overlay "$work/overlay.json" -run "^$1\$" "$2")
@@ -49,9 +48,6 @@ run() {
   "$examples/outcomes" run "$1" "$2" "$1.rust"
   OUTCOMES_BASES=$1 OUTCOMES_MUTANTS=$2 OUTCOMES_FILE=$1.go go_test TestOutcomes ./plugins/wasm
 }
-# The two modules Go deploys and wasmi refuses.
-run "$work/refused" 0
-"$examples/outcomes" refused "$work/refused.rust" "$work/refused.go"
 run "$work/edges" 0
 "$examples/outcomes" compare "$work/edges" "$work/edges.rust" "$work/edges.go"
 run "$work/bases" "$mutants"

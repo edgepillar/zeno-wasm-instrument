@@ -557,14 +557,6 @@ fn wide_exports(names: usize) -> Vec<u8> {
     assemble(&sections)
 }
 
-/// Modules Go deploys and wasmi refuses, each one step above a limit of its
-/// validator that no rule of the executor covers: 131 072 targets of one
-/// `br_table`, and 999 998 for the sum over all imports and exports of
-/// 2 + parameters + results of a function and 1 of anything else.
-pub fn refused_by_wasmi() -> Vec<Vec<u8>> {
-    vec![wide_branch_table(131_073), wide_exports(997)]
-}
-
 /// Modules at the edge of one rule each, which a random change seldom hits.
 pub fn edges() -> Vec<Vec<u8>> {
     let mut modules = vec![assemble(&smallest())];
@@ -812,8 +804,14 @@ pub fn edges() -> Vec<Vec<u8>> {
         sections.insert(10, vector(&bodies));
         modules.push(assemble(&sections));
     }
-    modules.push(wide_branch_table(131_072));
-    modules.push(wide_exports(996));
+
+    // The two caps that stand for limits of wasmparser, and these limits.
+    for targets in [65_536, 65_537, 131_072, 131_073] {
+        modules.push(wide_branch_table(targets));
+    }
+    for names in [510, 511, 996, 997] {
+        modules.push(wide_exports(names));
+    }
 
     // What stands around the sections.
     let small = assemble(&smallest());

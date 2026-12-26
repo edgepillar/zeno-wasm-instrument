@@ -33,7 +33,7 @@ fn every_code_hash_of_the_vectors() {
         assert_eq!(found, *expected, "module of {} bytes", module.len());
         deployed += usize::from(found.is_some());
     }
-    assert_eq!((modules.len(), deployed), (233, 189));
+    assert_eq!((modules.len(), deployed), (239, 192));
 }
 
 /// The frame a function passes to the entry helper, for each function.
@@ -104,30 +104,20 @@ fn every_generated_module_is_deployed() {
     }
 }
 
-/// wazero refuses this module and wasmi accepts it, so the port has to check.
+/// wasmi accepts this module, so the validator has to refuse it.
 #[test]
 fn the_labels_of_a_branch_table_have_one_type() {
     let module = corpus::mixed_branch_table();
     assert!(engine::accepts(&module), "wasmi checks it by itself now");
-    assert_eq!(derive(&module, engine::accepts), Err(Reject::EngineCompile));
+    assert_eq!(
+        derive(&module, engine::accepts),
+        Err(Reject::BrTableLabelTypes)
+    );
 }
 
 #[test]
 fn wasmi_accepts_every_module_with_unknown_operands() {
     for number in 0..4000 {
         assert!(engine::accepts(&corpus::unknown(number)), "module {number}");
-    }
-}
-
-/// Go deploys these two. `check.sh` runs that side.
-#[test]
-fn wasmi_refuses_two_kinds_of_module_by_its_own_limits() {
-    for module in corpus::refused_by_wasmi() {
-        assert_eq!(
-            derive(&module, |_| true).map(|_| ()),
-            Ok(()),
-            "a rule of the executor refuses it now"
-        );
-        assert_eq!(derive(&module, engine::accepts), Err(Reject::EngineCompile));
     }
 }

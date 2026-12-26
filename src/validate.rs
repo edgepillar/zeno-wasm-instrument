@@ -5,7 +5,7 @@
 //! agreement are the engine's. The checks run in the order of the Go code, so
 //! a module that breaks several rules is refused for the same one.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 use crate::{
     error::Reject,
@@ -27,6 +27,7 @@ const MAX_FUNCTIONS: u32 = 8192;
 const MAX_TOTAL_ELEMENT_ENTRIES: u64 = 16_384;
 const MAX_TYPE_COUNT: u32 = 1024;
 const MAX_EXPORT_NAME_LENGTH: usize = 256;
+const MAX_EXPORTS: u32 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Signature<'a> {
@@ -71,33 +72,6 @@ pub struct Module<'a> {
 impl<'a> Module<'a> {
     pub(crate) fn signature(&self, function: u32) -> Signature<'a> {
         self.types[self.functions[function as usize] as usize]
-    }
-
-    /// Whether the labels of every `br_table` have one type, as Core 1.0 wants.
-    ///
-    /// wazero checks it under the executor's configuration. wasmparser, and wasmi
-    /// with it, follows the later rule: after an instruction that never falls
-    /// through, one table may name labels of different types.
-    pub(crate) fn branch_tables_agree(&self) -> bool {
-        let local = &self.functions[self.imports as usize..];
-        self.bodies.iter().zip(local).all(|(body, type_index)| {
-            let mut labels = vec![self.types[*type_index as usize].result];
-            body.instrs.iter().all(|instr| {
-                match instr.op {
-                    0x02 | 0x04 => labels.push(instr.block_result()),
-                    0x03 => labels.push(None),
-                    0x0B => drop(labels.pop()),
-                    0x0E => {
-                        let mut targets =
-                            instr.targets().map(|depth| labels.iter().rev().nth(depth));
-                        let first = targets.next();
-                        return targets.all(|label| Some(label) == first);
-                    }
-                    _ => {}
-                }
-                true
-            })
-        })
     }
 }
 
@@ -334,6 +308,9 @@ impl<'a> Seen<'a> {
     }
 
     fn exports(&mut self, count: u32, reader: &mut Reader<'a>) -> Result<()> {
+        if count > MAX_EXPORTS {
+            return Err(Reject::TooManyExports);
+        }
         for _ in 0..count {
             let name = reader.sized()?;
             if name.len() > MAX_EXPORT_NAME_LENGTH {
@@ -422,7 +399,8 @@ impl<'a> Seen<'a> {
         for type_index in local {
             let mut body = Reader::new(reader.sized()?);
             let bytes = body.rest();
-            let params = self.types[*type_index as usize].params.len() as u64;
+            let signature = self.types[*type_index as usize];
+            let params = signature.params.len() as u64;
             let declared = declared_locals(&mut body, params)?;
             total += params + declared;
             if total > MAX_TOTAL_LOCALS {
@@ -435,6 +413,7 @@ impl<'a> Seen<'a> {
                 memories: self.memory.is_some().into(),
                 globals: self.globals.len() as u32,
                 locals: (params + declared) as u32,
+                result: signature.result,
             };
             bodies.push(Body {
                 locals: &bytes[..body.pos],

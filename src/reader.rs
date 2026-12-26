@@ -1,7 +1,7 @@
 //! The binary format: canonical LEB128, vectors, names, and one instruction
 //! at a time. Follows `leb128.go` and `binary.go`.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::{error::Reject, gas};
 
@@ -154,7 +154,11 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// How many entries each index space of the module has.
+/// The targets of one `br_table`, its default not counted.
+const MAX_BR_TABLE_TARGETS: u32 = 1 << 16;
+
+/// How many entries each index space of the module has, and what the function
+/// returns.
 pub(crate) struct Bounds {
     pub(crate) types: u32,
     pub(crate) functions: u32,
@@ -162,6 +166,7 @@ pub(crate) struct Bounds {
     pub(crate) memories: u32,
     pub(crate) globals: u32,
     pub(crate) locals: u32,
+    pub(crate) result: Option<u8>,
 }
 
 /// One instruction of a function body.
@@ -178,14 +183,6 @@ impl Instr<'_> {
     /// The result of a `block`, a `loop` or an `if`.
     pub(crate) fn block_result(&self) -> Option<u8> {
         (self.arg != u32::from(VOID)).then_some(self.arg as u8)
-    }
-
-    /// The labels of a `br_table`, the default last.
-    pub(crate) fn targets(&self) -> impl Iterator<Item = usize> {
-        let mut reader = Reader::new(self.bytes);
-        // The opcode and the count come first.
-        let _ = (reader.byte(), reader.u32());
-        core::iter::from_fn(move || reader.u32().ok().map(|depth| depth as usize))
     }
 }
 
@@ -221,6 +218,9 @@ fn check_opcode(reader: &mut Reader<'_>, op: u8) -> Result<()> {
 
 /// Decodes a function body's instructions, each index checked against `bounds`.
 /// The body ends with the `end` that closes the function, at its last byte.
+///
+/// Core 1.0 gives the labels of one `br_table` one type. wasmi does not check it
+/// in unreachable code, so it is checked here.
 pub(crate) fn instructions<'a>(body: &'a [u8], bounds: &Bounds) -> Result<Vec<Instr<'a>>> {
     fn index(reader: &mut Reader<'_>, count: u32, reason: Reject) -> Result<u32> {
         let index = reader.u32()?;
@@ -233,23 +233,36 @@ pub(crate) fn instructions<'a>(body: &'a [u8], bounds: &Bounds) -> Result<Vec<In
 
     let mut reader = Reader::new(body);
     let mut instrs = Vec::new();
-    let mut depth = 1;
-    while depth > 0 {
+    // What a branch to each open block carries: its result, and nothing for a loop.
+    let mut labels = vec![bounds.result];
+    while !labels.is_empty() {
+        let depth = labels.len() as u32;
         let start = reader.pos;
         let op = reader.byte().map_err(|_| Reject::MalformedFunctionBody)?;
         check_opcode(&mut reader, op)?;
         let mut arg = 0;
         match op {
             0x02..=0x04 => {
-                arg = reader.block_type()?.into();
-                depth += 1;
+                let block_type = reader.block_type()?;
+                arg = block_type.into();
+                labels.push((op != 0x03 && block_type != VOID).then_some(block_type));
             }
-            0x0B => depth -= 1,
+            0x0B => drop(labels.pop()),
             0x0C | 0x0D => arg = index(&mut reader, depth, Reject::LabelOutOfBounds)?,
             0x0E => {
                 arg = reader.count()?;
+                if arg > MAX_BR_TABLE_TARGETS {
+                    return Err(Reject::BrTableTooLarge);
+                }
+                let mut wanted = None;
+                let mut mixed = false;
                 for _ in 0..=arg {
-                    index(&mut reader, depth, Reject::LabelOutOfBounds)?;
+                    let label = index(&mut reader, depth, Reject::LabelOutOfBounds)?;
+                    let found = labels[(depth - 1 - label) as usize];
+                    mixed |= *wanted.get_or_insert(found) != found;
+                }
+                if mixed {
+                    return Err(Reject::BrTableLabelTypes);
                 }
             }
             0x10 => {

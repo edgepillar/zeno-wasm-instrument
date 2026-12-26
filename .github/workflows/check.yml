@@ -30,18 +30,12 @@ jobs:
         with:
           path: crate
           persist-credentials: false
+      # The proposal, and the go-zenon commit its go.mod pins, in the layout that
+      # go.mod expects.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          repository: Zeno-L2/zeno-docs
-          ref: dfd12b806e6a222ff18d7624bb57ca302b149947
-          path: zeno/zeno-docs
-          persist-credentials: false
-      # Release 0.1.1, and the go-zenon commit its go.mod pins, in the layout
-      # that go.mod expects.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          repository: Zeno-L2/zeno-executor
-          ref: zeno-exec-v0.1.1
+          repository: edgepillar/zeno-executor
+          ref: 81e57bfc72a2dc26371b70b4d7685f42a71d2f54
           path: zeno/zeno-executor
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -56,6 +50,14 @@ jobs:
         with:
           go-version-file: zeno/zeno-executor/go.mod
           cache-dependency-path: zeno/zeno-executor/go.sum
+      # Its vectors are not in zeno-docs yet.
+      - run: |
+          mkdir -p "$ZENO_DOCS/wasm-vm"
+          cp plugins/wasm/testdata/execution-conformance-v1.json \
+            plugins/wasm/internal/module/testdata/wasm-gas-table-v1.json "$ZENO_DOCS/wasm-vm/"
+        working-directory: zeno/zeno-executor
+      - run: go test ./plugins/wasm/...
+        working-directory: zeno/zeno-executor
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: rustup target add wasm32v1-none
       # The library must build where there is no standard library.
