@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compares this crate with zeno-executor: the outcome of the deployment pipeline
-# on every module of two corpora, and what calls of the first one do on both
+# on every module of three corpora, and what calls of the first one do on both
 # engines.
 #
 #   ZENO_EXECUTOR=<checkout at f229340> ZENO_DOCS=<checkout> \
@@ -45,20 +45,14 @@ export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases
 go_test TestRuns ./plugins/wasm/internal/engine
 "$examples/runs" "$artifacts" "$work/bases" "$work/runs"
 
-compare() {
+run() {
   "$examples/outcomes" run "$1" "$2" "$1.rust"
   OUTCOMES_BASES=$1 OUTCOMES_MUTANTS=$2 OUTCOMES_FILE=$1.go go_test TestOutcomes ./plugins/wasm
-  "$examples/outcomes" compare "$1" "$1.rust" "$1.go"
 }
-compare "$work/edges" 0
-
-# The two modules Go deploys and wasmi refuses. The day one of them agrees, the
-# README is out of date.
-if known=$(compare "$work/refused" 0) || ! grep -q "; 2 different$" <<< "$known"; then
-  echo "expected two known differences:"
-  echo "$known"
-  exit 1
-fi
-echo "2 modules refused by wasmi alone, as expected"
-
-compare "$work/bases" "$mutants"
+# The two modules Go deploys and wasmi refuses.
+run "$work/refused" 0
+"$examples/outcomes" refused "$work/refused.rust" "$work/refused.go"
+run "$work/edges" 0
+"$examples/outcomes" compare "$work/edges" "$work/edges.rust" "$work/edges.go"
+run "$work/bases" "$mutants"
+"$examples/outcomes" compare "$work/bases" "$work/bases.rust" "$work/bases.go"

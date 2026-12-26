@@ -559,7 +559,7 @@ fn wide_exports(names: usize) -> Vec<u8> {
 
 /// Modules Go deploys and wasmi refuses, each one step above a limit of its
 /// validator that no rule of the executor covers: 131 072 targets of one
-/// `br_table`, and 1 000 000 for the sum over all imports and exports of
+/// `br_table`, and 999 998 for the sum over all imports and exports of
 /// 2 + parameters + results of a function and 1 of anything else.
 pub fn refused_by_wasmi() -> Vec<Vec<u8>> {
     vec![wide_branch_table(131_073), wide_exports(997)]
