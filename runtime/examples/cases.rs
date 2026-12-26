@@ -31,9 +31,9 @@ use std::{
 
 use corpus::Random;
 use zeno_wasm_runtime::{
-    Address, Admitted, AssetId, Bounds, Context, Driver, Effects, Halt, Hash, Observed, Runtime,
-    RuntimeConfig, Status, Store, U256, chunks_hash, path, receipt, relayed, replay, sha3, sidecar,
-    state_root,
+    Address, Admitted, AssetId, Bounds, Context, Driver, Effects, Halt, Hash, Held, Limits,
+    Observed, Record, Runtime, RuntimeConfig, Status, Store, U256, chunks_hash, path, receipt,
+    relayed, replay, sha3, sidecar, state_root,
 };
 
 type Leaves = BTreeMap<Hash, Vec<u8>>;
@@ -945,6 +945,16 @@ impl Generator {
             if self.plenty || self.random.chance(90) {
                 let cap = if last > 3 || self.plenty {
                     MAX
+                } else if self.run.is_some() {
+                    // Two inputs reach these together.
+                    self.pick(&[
+                        MAX,
+                        number(1000),
+                        number(5),
+                        number(3),
+                        number(2),
+                        number(1),
+                    ])
                 } else {
                     self.pick(&[MAX, MAX, MAX, number(1000), number(1)])
                 };
@@ -1157,11 +1167,26 @@ impl Generator {
         store.apply(&writes).expect("the store is whole");
 
         let first_batch = self.random.next() >> 40;
-        let mut driver = Driver::new(runtime, store, DOMAIN, EXECUTOR, first_batch);
+        let mut runtime = runtime;
+        let mut limits = Limits::default();
         if self.random.chance(25) {
-            driver.limits.check_bytes = self.random.below(600_000) as u64;
+            // What the first inputs of a batch take exactly, or one byte less.
+            let mut trial = Driver::new(runtime, store.clone(), DOMAIN, EXECUTOR, 0);
+            let batch = trial.next_batch(&mut inputs.iter().cloned());
+            runtime = trial.into_state().0;
+            let records = batch.ok().flatten().map(|batch| {
+                let records = Bounds::widest().decode(&batch.bundle);
+                records.expect("it is the driver's own")
+            });
+            let records = records.unwrap_or_default();
+            let some = self.random.below(records.len() + 1);
+            let bytes = (records.into_iter().zip(&inputs).take(some))
+                .map(|(record, input)| check_bytes(record, &input.context.config))
+                .sum::<u64>();
+            limits.check_bytes = bytes.saturating_sub(self.random.below(2) as u64);
         }
-        let check_bytes = driver.limits.check_bytes;
+        let mut driver = Driver::new(runtime, store, DOMAIN, EXECUTOR, first_batch);
+        driver.limits = limits;
         let (mut batches, mut halted) = (Vec::new(), false);
         let mut source = inputs.iter().cloned();
         loop {
@@ -1252,9 +1277,10 @@ impl Generator {
             .collect();
         writeln!(
             out,
-            "{{\"first\":{first},\"set\":{},\"check\":{check_bytes},\"batch\":{first_batch},\"inputs\":[{}],\
+            "{{\"first\":{first},\"set\":{},\"check\":{},\"batch\":{first_batch},\"inputs\":[{}],\
              \"batches\":[{}],\"halt\":{halted},\"mutants\":[{}]}}",
             leaves_json(&set),
+            limits.check_bytes,
             lines.join(","),
             batches.join(","),
             mutants.join(","),
@@ -1269,6 +1295,38 @@ impl Generator {
     /// As many messages for L1 as one input may send, so that a few inputs have
     /// more than a batch hands over.
     fn flood(&mut self) -> (&'static str, Case) {
+        // Eleven of them are 2112 messages, what a batch hands over, or one more.
+        let messages = match self.random.below(20) {
+            0 => 200 + self.random.below(56),
+            1 | 2 => 193,
+            _ => 192,
+        };
+        let mut asset = ZERO;
+        asset[31] = 1;
+        (
+            "flood",
+            self.send(self.contracts[0], asset, number(1), messages),
+        )
+    }
+
+    /// A part of what a batch may withdraw of an asset, so that a few inputs reach
+    /// the cap together, or pass it.
+    fn withdraw(&mut self) -> (&'static str, Case) {
+        let mut asset = ZERO;
+        asset[31] = self.random.below(4) as u8;
+        let cap = self.caps.get(&asset).copied().unwrap_or(ZERO);
+        let part = if self.random.chance(50) {
+            half(cap)
+        } else {
+            cap
+        };
+        let amount = self.near(part).min(number(1000));
+        let contract = self.pick(&[self.contracts[0], self.contracts[1]]);
+        ("withdraw", self.send(contract, asset, amount, 1))
+    }
+
+    /// A call that does nothing but send messages of the same amount to L1.
+    fn send(&mut self, contract: Hash, asset: AssetId, amount: U256, messages: usize) -> Case {
         let mut context = self.context();
         context.config = RuntimeConfig {
             max_call_payload: 60_000,
@@ -1276,36 +1334,26 @@ impl Generator {
             max_execution_result: 1 << 17,
             ..DEFAULT
         };
-        let contract = self.contracts[0];
-        // Eleven of them are 2112 messages, what a batch hands over, or one more.
-        let messages = match self.random.below(20) {
-            0 => 200 + self.random.below(56) as u32,
-            1 | 2 => 193,
-            _ => 192,
-        };
-        let mut blob = vec![0, 1];
-        blob.extend(context.input_index.to_be_bytes());
-        blob.extend([0; 8]);
-        blob.extend(messages.to_be_bytes());
+        let index = context.input_index.to_be_bytes();
+        let mut blob = [&[0, 1], &index[..], &[0; 8]].concat();
+        blob.extend((messages as u32).to_be_bytes());
         for at in 0..messages {
             blob.extend(contract);
-            blob.extend(context.input_index.to_be_bytes());
-            blob.extend(at.to_be_bytes());
-            let mut asset = ZERO;
-            asset[31] = 1;
-            if at % 3 == 0 {
+            blob.extend(index);
+            blob.extend((at as u32).to_be_bytes());
+            if self.random.chance(30) {
                 blob.push(2);
             } else {
                 blob.push(1);
                 blob.extend([5; 20]);
             }
-            blob.extend([asset, number(1)].concat());
+            blob.extend([asset, amount].concat());
             blob.extend([0; 4]);
         }
         blob.extend([0; 4 + 32]);
         let data = [&[0], &blob[..]].concat();
         let payload = self.plain(&contract, 90_000_000, (ZERO, ZERO), &data);
-        ("flood", Case { context, payload })
+        Case { context, payload }
     }
 
     fn world(&mut self, world: u64, out: &mut impl Write) {
@@ -1384,6 +1432,15 @@ impl Generator {
             self.many_assets = !flood && self.random.chance(20);
             if self.plenty {
                 self.caps();
+            } else {
+                for contract in self.contracts.clone() {
+                    for last in 0..4 {
+                        let mut asset = ZERO;
+                        asset[31] = last;
+                        let balance = Some(number(1 << 20).to_vec());
+                        self.set(Self::custody_path(&contract, &asset), balance);
+                    }
+                }
             }
             if flood {
                 let balance = Self::custody_path(
@@ -1402,11 +1459,12 @@ impl Generator {
             if !self.admitted && self.random.chance(15) {
                 self.disturb();
             }
-            if self.random.chance(if self.calm { 1 } else { 10 }) {
+            if self.random.chance(if self.plenty { 1 } else { 10 }) {
                 self.caps();
             }
             let (name, case) = match self.random.below(100) {
                 0..=80 if flood && self.calm => self.flood(),
+                0..=25 if self.calm && !self.plenty && !self.admitted => self.withdraw(),
                 0..=71 => self.call(),
                 72..=85 => self.deployer(),
                 86..=92 => self.storage(),
@@ -1416,6 +1474,25 @@ impl Generator {
         }
         self.close(out);
     }
+}
+
+/// The bytes that a check of one record hashes. `max_execution_result` stands for
+/// its result.
+fn check_bytes(record: Record, config: &RuntimeConfig) -> u64 {
+    let values = record.witnesses.iter().map(|witness| match &witness.held {
+        Held::Digest { len, .. } => *len,
+        Held::Absent if witness.proof[0] == 2 => {
+            let len = &witness.proof[witness.proof.len() - 36..][..4];
+            u32::from_be_bytes(len.try_into().expect("4 bytes"))
+        }
+        _ => 0,
+    });
+    let values: u64 = values.map(u64::from).sum();
+    let empty = Record {
+        result: Vec::new(),
+        ..record
+    };
+    values + empty.encode().len() as u64 + u64::from(config.max_execution_result)
 }
 
 fn leaves_json(leaves: &BTreeMap<Hash, Option<Vec<u8>>>) -> String {
