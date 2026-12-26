@@ -1263,6 +1263,7 @@ impl Generator {
         let batches: Vec<String> = (batches.iter())
             .map(|batch| {
                 let messages = relayed(&batch.bundle, &batch.commitment.outbox);
+                assert!(relayed(&batch.bundle, &[1; 32]).is_err());
                 let messages: Vec<String> = (messages.expect("the bundle is its own").iter())
                     .map(|one| format!("[\"{}\",\"{}\"]", hex(&one.message), hex(&one.proof)))
                     .collect();
@@ -1546,10 +1547,16 @@ fn input_json(context: &Context, payload: &[u8]) -> String {
     )
 }
 
-/// A bundle with something wrong in it: any byte, a length, or a part of it gone.
+/// A bundle with something wrong in it: any byte, a length, a part of it gone, or
+/// its last input.
 fn mutate(random: &mut Random, bundle: &[u8]) -> Vec<u8> {
     let mut out = bundle.to_vec();
-    match random.below(8) {
+    match random.below(9) {
+        8 => {
+            let mut records = Bounds::widest().decode(bundle).expect("it is whole");
+            records.pop();
+            out = records.iter().flat_map(Record::encode).collect();
+        }
         0 => out.truncate(random.below(out.len())),
         1 => out.extend(vec![0; 1 + random.below(40)]),
         2 => {

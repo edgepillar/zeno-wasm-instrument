@@ -443,6 +443,13 @@ fn main() {
                         root = sha3(&[&[1], &root, &[9; 32]]);
                     }
                 }
+                if random.chance(10) {
+                    // One more step, on a side that may not be one.
+                    let steps = (proof.len() - 4) / 33 + 1;
+                    proof[..4].copy_from_slice(&(steps as u32).to_be_bytes());
+                    proof.push(random.below(4) as u8);
+                    proof.extend(hash(random));
+                }
                 proof
             }
         };

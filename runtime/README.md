@@ -54,7 +54,7 @@ Not here: the public outputs of a validity proof, and `NextBatchTo`, which cuts 
 
 [This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/51950878748) on GitHub compared 100 000 sequences with 1 344 916 inputs: 1 230 552 ended in a receipt, 468 317 of these with `SUCCESS`, and 114 364 in a halt. No difference. `./check.sh` at the root of the repository runs the same comparison on 10 000 sequences and prints how many inputs of each kind ended in which status.
 
-**Batches.** `examples/cases.rs batches` gives longer sequences to the driver, and `go/batches_test.go` gives them to the driver of the executor over its own plugin. They compare each commitment, bundle and list of receipts, the messages for L1 with their proofs, the domain's input chain, and where a halt ends the run. The generator fills batches up to each limit: 64 inputs, 16 assets, the withdrawal caps, sums past 2^256, 2 112 messages for L1 and the bytes a check hashes. Every batch runs again from its bundle alone, and an altered bundle never passes.
+**Batches.** `examples/cases.rs batches` gives longer sequences to the driver, and `go/batches_test.go` gives them to the driver of the executor over its own plugin. They compare each commitment, bundle and list of receipts, the messages for L1 with their proofs, the domain's input chain, and where a halt ends the run. The generator fills batches up to each limit: 64 inputs, 16 assets, the withdrawal caps, sums past 2^256, 2 112 messages for L1 and the bytes a check hashes. Every batch runs again from its bundle alone, and an altered bundle never passes. No published vector covers where a batch ends, so this comparison is all that pins it.
 
 `examples/cases.rs admitted` writes the same with nothing in it that L1 would refuse: the state starts empty and only inputs change it, each of them passes the checks of Settlement, and the bounds of the domain are any that Settlement registers. No such input may halt, because a halt stops the domain. None does, apart from the two bounds at the end of this page.
 
@@ -62,7 +62,16 @@ Not here: the public outputs of a validity proof, and `NextBatchTo`, which cuts 
 
 **Encodings.** `examples/encodings.rs` writes bundles, results, commitments, configurations, inputs and list proofs at the edge of every bound, and `go/encodings_test.go` compares which of them the decoders accept.
 
-**Deliberate faults.** To see what the two checks notice, 81 single faults were put into this crate, one at a time: a limit moved by one, a check left out, a charge forgotten, a key not read. The sequences of 1 500 worlds differ from the Go code for 79 of them. The other two change nothing that can be observed.
+[This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52013559685) on GitHub, at `f0cf77b`, found no difference in any of the three:
+
+| Comparison | Size |
+|---|---|
+| Batches, with every kind of input and state | 359 326 inputs in 70 661 batches, 3 548 halts, 20 310 altered bundles |
+| Batches of admitted inputs only | 315 958 inputs in 22 729 batches, no halt, 5 646 altered bundles |
+| Trees | 20 000 trees, 69 829 proofs, 104 802 altered claims |
+| Encodings | 200 000, of which 99 457 are accepted |
+
+**Deliberate faults.** To see what the vectors and the sequences notice, 81 single faults were put into the code that runs one input, one at a time: a limit moved by one, a check left out, a charge forgotten, a key not read. The sequences of 1 500 worlds differ from the Go code for 79 of them. The other two change nothing that can be observed.
 
 The vectors notice 60 of the 79. Seven of the 19 they miss end in a halt, which has no receipt and so no vector, and two need a state no input leads to. The other ten are rules that no published vector pins. [zeno-executor#6](https://github.com/Zeno-L2/zeno-executor/pull/6) proposes vectors for nine of them:
 
@@ -80,6 +89,8 @@ The vectors notice 60 of the 79. Seven of the 19 they miss end in a halt, which 
 | The input hash of an unknown kind covers its first 33 bytes | none: the file stores only those |
 
 This crate gives the receipt of all 286 vectors there, and with them the vectors notice the nine faults too.
+
+Another 112 faults went into the batches, the tree and the encodings. The tests and the three comparisons notice 108 of them. The other four change nothing that can be observed: `replay` compares the whole bundle in the end, for example, so it refuses a missing witness even when nothing else does.
 
 ## Two bounds to know about
 
