@@ -52,9 +52,11 @@ mkfifo "$work/pipe"
 "$examples/cases" 0 "$worlds" > "$work/pipe" &
 CASES_FILE=$work/pipe go_test TestCases ./plugins/wasm
 wait $!
-"$examples/cases" batches 0 "$batches" > "$work/pipe" &
-BATCHES_FILE=$work/pipe go_test TestBatches ./internal/batch
-wait $!
+for kind in batches admitted; do
+  "$examples/cases" "$kind" 0 "$batches" > "$work/pipe" &
+  BATCHES_FILE=$work/pipe go_test TestBatches ./internal/batch
+  wait $!
+done
 "$examples/trees" 0 20000 > "$work/pipe" &
 TREES_FILE=$work/pipe go_test TestTrees ./internal/batch
 wait $!

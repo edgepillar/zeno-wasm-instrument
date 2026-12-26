@@ -56,6 +56,8 @@ Not here: the public outputs of a validity proof, and `NextBatchTo`, which cuts 
 
 **Batches.** `examples/cases.rs batches` gives longer sequences to the driver, and `go/batches_test.go` gives them to the driver of the executor over its own plugin. They compare each commitment, bundle and list of receipts, the messages for L1 with their proofs, the domain's input chain, and where a halt ends the run. The generator fills batches up to each limit: 64 inputs, 16 assets, the withdrawal caps, sums past 2^256, 2 112 messages for L1 and the bytes a check hashes. Every batch runs again from its bundle alone, and an altered bundle never passes.
 
+`examples/cases.rs admitted` writes the same with nothing in it that L1 would refuse: the state starts empty and only inputs change it, each of them passes the checks of Settlement, and the bounds of the domain are any that Settlement registers. No such input may halt, because a halt stops the domain. None does, apart from the two bounds at the end of this page.
+
 **State trees.** `examples/trees.rs` builds trees whose paths share prefixes of any length, and `go/trees_test.go` compares roots, proofs and the verdict on altered claims with `common/trie`. Inside the generator, a set of proofs has to give the root after a list of writes that the whole tree gives.
 
 **Encodings.** `examples/encodings.rs` writes bundles, results, commitments, configurations, inputs and list proofs at the edge of every bound, and `go/encodings_test.go` compares which of them the decoders accept.
@@ -79,6 +81,11 @@ The vectors notice 60 of the 79. Seven of the 19 they miss end in a halt, which 
 
 This crate gives the receipt of all 286 vectors there, and with them the vectors notice the nine faults too.
 
-## A bound to know about
+## Two bounds to know about
 
-A deployment and an upgrade return 64 bytes, two hashes. Settlement accepts a `max_return_data` from 1 byte up, and under one below 64 the driver cannot encode such a result and halts. No domain is configured like that: the default is 4 KiB. `apply` returns `Halt` for it, as the executor does.
+Settlement registers a `max_return_data` and a `max_state_value_size` from 1 byte up. The WASM runtime needs 64 bytes of the first and 32 of the second:
+
+- A deployment and an upgrade return 64 bytes, two hashes. With a lower `max_return_data` the driver cannot encode such a result and halts.
+- The runtime's own leaves have up to 32 bytes. With a lower `max_state_value_size` the plugin refuses every input, which is a halt too.
+
+No domain is configured like that: the defaults are 4 KiB and 16 KiB. `apply` returns `Halt` for both, as the executor does.

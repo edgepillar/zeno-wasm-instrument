@@ -5,11 +5,13 @@
 //! ```text
 //! cases <first world> <number of worlds> > <file or pipe>
 //! cases batches <first world> <number of worlds> > <file or pipe>
+//! cases admitted <first world> <number of worlds> > <file or pipe>
 //! ```
 //!
 //! With `batches` a line is a run of inputs and the batches a driver makes of
 //! them, for `go/batches_test.go`. Each batch also ran again from its bundle
-//! alone.
+//! alone. `admitted` writes the same with nothing in it that L1 refuses: only
+//! inputs change the state, from the empty one on. No such input may halt.
 //!
 //! A world is a state with a few contracts and what happens to them. Inputs aim
 //! at the edge of each rule: many are run once on a copy of the state, and their
@@ -139,6 +141,10 @@ struct Generator {
     plenty: bool,
     /// More assets than a batch may move.
     many_assets: bool,
+    /// Only what L1 admits.
+    admitted: bool,
+    /// All an asset ever brought in. L1 keeps it below 2^256.
+    deposited: BTreeMap<AssetId, U256>,
     run: Option<Run>,
 }
 
@@ -266,7 +272,28 @@ impl Generator {
     fn context(&mut self) -> Context {
         self.index += 1 + self.random.below(3) as u64;
         let mut config = DEFAULT;
-        if self.random.chance(12) {
+        if self.admitted && self.random.chance(30) {
+            // Any bounds Settlement registers, most of them near their lowest.
+            let mut low = |usual: u32| match self.random.below(10) {
+                0..=5 => usual,
+                6 => 1,
+                7 => 1 + self.random.below(40) as u32,
+                _ => 1 + self.random.below(1000) as u32,
+            };
+            config = RuntimeConfig {
+                max_call_payload: low(8 << 10),
+                max_input_gas: 100_000 * u64::from(low(1000)),
+                max_return_data: low(4 << 10),
+                max_execution_result: low(32 << 10),
+                max_state_value_size: low(16 << 10),
+                max_events_per_execution: low(64) as u16,
+                max_event_data_size: low(1 << 10),
+                max_topics_per_event: low(4) as u8,
+                max_outbox_per_execution: low(32) as u16,
+                max_chunked_payload: low(256 << 10),
+                storage_fees: 0,
+            };
+        } else if self.random.chance(12) {
             let small = |random: &mut Random, max: usize| random.below(max) as u32;
             match self.random.below(10) {
                 0 => config.max_state_value_size = 31 + small(&mut self.random, 70),
@@ -998,21 +1025,82 @@ impl Generator {
         .expect("write a case");
     }
 
+    /// Whether L1 lets an input into the chain of its domain. It counts a deposit
+    /// when it does.
+    fn admits(&mut self, case: &Case) -> bool {
+        let Case { context, payload } = case;
+        let (config, data) = (&context.config, &context.source_data);
+        let field = |at: usize, len: usize| payload.get(at..at + len).unwrap_or_default();
+        let number = |at| field(at, 8).try_into().map_or(u64::MAX, u64::from_be_bytes);
+        let input = Admitted {
+            context: context.clone(),
+            payload: payload.clone(),
+            ordinal: 0,
+            used_plasma: 0,
+            fee: ZERO,
+            caps: BTreeMap::new(),
+        };
+        if RuntimeConfig::decode(&config.encode()).is_err() || input.record().is_err() {
+            return false;
+        }
+        // Where the fields of each kind lie.
+        match payload[0] {
+            0 | 1 if data.is_empty() && number(65) <= config.max_input_gas => {
+                let [asset, amount]: [U256; 2] =
+                    [73, 105].map(|at| field(at, 32).try_into().expect("it decodes"));
+                if amount == ZERO {
+                    return payload[0] == 0 && asset == ZERO;
+                }
+                let before = self.deposited.get(&asset).copied().unwrap_or(ZERO);
+                let after = add(before, amount);
+                // No token has a supply above 2^255 - 1.
+                let admits = amount[0] < 0x80 && after >= before;
+                if admits {
+                    self.deposited.insert(asset, after);
+                }
+                admits
+            }
+            7 => data.is_empty(),
+            8 => {
+                number(65) <= config.max_input_gas
+                    && !data.is_empty()
+                    && number(105) == data.len() as u64
+                    && field(113, 32) == chunks_hash(data)
+            }
+            _ => false,
+        }
+    }
+
     /// Puts an input into the run. What changes the state otherwise ends one.
     fn collect(&mut self, name: &'static str, case: Case, out: &mut impl Write) {
         let patch = std::mem::take(&mut self.patch);
         if !patch.is_empty() {
             self.close(out);
         }
+        let over = self.run.as_ref().is_some_and(|run| run.over);
+        if over || self.admitted && !self.admits(&case) {
+            return;
+        }
         let result = self.run(&case).0;
         let halts = result.is_err();
+        if self.admitted && halts {
+            // Settlement registers these two bounds, and the runtime cannot work
+            // with them: its own leaves have 32 bytes, its own return data 64.
+            let config = &case.context.config;
+            assert!(
+                config.max_state_value_size < 32 || config.max_return_data < 64,
+                "{name} halts: {:?}",
+                result.err()
+            );
+            return;
+        }
         // A halt ends the driver, so it only comes last.
         if halts && !self.random.chance(10) {
             self.run.as_mut().expect("batches").set.extend(patch);
             return;
         }
         let fee = match self.random.below(300) {
-            0 => MAX,
+            0 if !self.admitted => MAX,
             _ if name == "buy storage" => number(self.random.next().into()),
             _ => ZERO,
         };
@@ -1042,7 +1130,6 @@ impl Generator {
         });
         if halts {
             self.close(out);
-            self.run.as_mut().expect("batches").over = true;
         }
     }
 
@@ -1167,6 +1254,8 @@ impl Generator {
         )
         .expect("write a run");
         let run = self.run.as_mut().expect("batches");
+        // The state holds a part of a batch that never closed.
+        run.over |= halted;
         (run.runtime, run.store) = (runtime, store);
     }
 
@@ -1218,7 +1307,8 @@ impl Generator {
         self.patch.clear();
         self.contracts.clear();
         self.index = self.random.next() >> 20;
-        (self.calm, self.plenty, self.many_assets) = (false, false, false);
+        (self.calm, self.plenty, self.many_assets) = (self.admitted, false, false);
+        self.deposited.clear();
         self.caps();
         if let Some(run) = &mut self.run {
             (run.first, run.over, run.store) = (true, false, Store::default());
@@ -1252,10 +1342,20 @@ impl Generator {
             }
             self.write(policy == 0, "deploy", Case { context, payload }, out);
             assert_eq!(self.contracts.last(), Some(&contract));
+            if self.admitted {
+                let context = self.context();
+                let payload = [
+                    self.head(7),
+                    contract.to_vec(),
+                    20_000u64.to_be_bytes().to_vec(),
+                ];
+                let payload = payload.concat();
+                self.write(false, "buy storage", Case { context, payload }, out);
+            }
         }
 
         // No deployment gives a contract the id 0. A state could still hold one.
-        if self.random.chance(30) {
+        if !self.admitted && self.random.chance(30) {
             for local in [1, 2] {
                 let leaf = self
                     .leaves
@@ -1267,7 +1367,7 @@ impl Generator {
         }
 
         // Longer runs of inputs make fuller batches.
-        let flood = self.run.is_some() && self.random.chance(5);
+        let flood = self.run.is_some() && !self.admitted && self.random.chance(5);
         let mut inputs = self.random.below(24);
         if self.run.is_some() && self.random.chance(50) {
             for contract in self.contracts.clone() {
@@ -1292,7 +1392,7 @@ impl Generator {
             if self.run.as_ref().is_some_and(|run| run.over) {
                 break;
             }
-            if self.random.chance(15) {
+            if !self.admitted && self.random.chance(15) {
                 self.disturb();
             }
             if self.random.chance(if self.calm { 1 } else { 10 }) {
@@ -1399,7 +1499,8 @@ fn add(a: U256, b: U256) -> U256 {
 
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    let batches = args.first().is_some_and(|arg| arg == "batches");
+    let admitted = args.first().is_some_and(|arg| arg == "admitted");
+    let batches = admitted || args.first().is_some_and(|arg| arg == "batches");
     if batches {
         args.remove(0);
     }
@@ -1407,7 +1508,7 @@ fn main() {
         .map(|arg| arg.parse().expect("a number"))
         .collect();
     let [first, worlds] = args[..] else {
-        eprintln!("cases [batches] <first world> <number of worlds>");
+        eprintln!("cases [batches | admitted] <first world> <number of worlds>");
         std::process::exit(2);
     };
     let mut generator = Generator {
@@ -1424,6 +1525,8 @@ fn main() {
         calm: false,
         plenty: false,
         many_assets: false,
+        admitted,
+        deposited: BTreeMap::new(),
         run: batches.then(|| Run {
             first: true,
             set: BTreeMap::new(),
