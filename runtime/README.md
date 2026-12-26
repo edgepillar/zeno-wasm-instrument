@@ -88,4 +88,4 @@ Settlement registers a `max_return_data` and a `max_state_value_size` from 1 byt
 - A deployment and an upgrade return 64 bytes, two hashes. With a lower `max_return_data` the driver cannot encode such a result and halts.
 - The runtime's own leaves have up to 32 bytes. With a lower `max_state_value_size` the plugin refuses every input, which is a halt too.
 
-No domain is configured like that: the defaults are 4 KiB and 16 KiB. `apply` returns `Halt` for both, as the executor does.
+No domain is configured like that: the defaults are 4 KiB and 16 KiB. This crate halts in both cases, and at the same point: the first one closes the batch before it when the deployment does not fit there any more.

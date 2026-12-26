@@ -225,9 +225,8 @@ impl Settlement<'_> {
         };
 
         // Step 8: the length of the whole result. The roots do not change it.
-        if effects.result(self.input_index, [ZERO; 2]).len()
-            > self.config.max_execution_result as usize
-        {
+        let result = effects.result(self.config, self.input_index, [ZERO; 2])?;
+        if result.len() > self.config.max_execution_result as usize {
             return too_large;
         }
         Ok(Ok(effects))
@@ -277,8 +276,20 @@ impl Settlement<'_> {
 
 impl Effects {
     /// The canonical `ExecutionResult`, with the state roots around it.
-    pub fn result(&self, input_index: u64, roots: [Hash; 2]) -> Vec<u8> {
-        execution_result(
+    pub fn result(
+        &self,
+        config: &RuntimeConfig,
+        input_index: u64,
+        roots: [Hash; 2],
+    ) -> Result<Vec<u8>, Halt> {
+        // Only a deployment and an upgrade can: they return two hashes, whatever
+        // the bound is.
+        if self.return_data.len() > config.max_return_data as usize {
+            return Err(Halt(
+                "max_return_data is below the runtime's own return data",
+            ));
+        }
+        Ok(execution_result(
             input_index,
             roots,
             &self.writes,
@@ -286,7 +297,7 @@ impl Effects {
             &self.outbox,
             &self.return_data,
             &self.claimed,
-        )
+        ))
     }
 }
 

@@ -703,7 +703,8 @@ impl Generator {
                 *payload = build(self, context, effects.gas_used.saturating_sub(less as u64));
             }
             2 => {
-                let len = effects.result(0, [ZERO; 2]).len() - short;
+                let result = effects.result(&context.config, 0, [ZERO; 2]);
+                let len = result.expect("it ran").len() - short;
                 context.config.max_execution_result = len as u32;
             }
             3 => {
@@ -956,7 +957,12 @@ impl Generator {
         let mut state = Observed::new(Rc::new(self.leaves.clone()));
         let result = self
             .runtime
-            .apply(&mut state, &case.context, &self.caps, &case.payload);
+            .apply(&mut state, &case.context, &self.caps, &case.payload)
+            // A result that cannot be encoded halts like an input that cannot run.
+            .and_then(|(effects, hash)| {
+                effects.result(&case.context.config, 0, [ZERO; 2])?;
+                Ok((effects, hash))
+            });
         (result, state)
     }
 
@@ -1006,10 +1012,11 @@ impl Generator {
                 if name == "deploy" && effects.status == Status::Success {
                     self.contracts.push(effects.contract);
                 }
+                let result = effects.result(&case.context.config, index, [before, after]);
                 let expected = format!(
                     "\"receipt\":\"{}\",\"result\":\"{}\",\"witness\":{{{}}}",
                     hex(&receipt(index, &input_hash, batch, &effects)),
-                    hex(&effects.result(index, [before, after])),
+                    hex(&result.expect("it ran")),
                     witness.join(","),
                 );
                 (format!("{:?}", effects.status), expected)

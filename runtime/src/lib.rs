@@ -207,13 +207,6 @@ impl Runtime {
                 }
             }
         };
-        // Only a deployment and an upgrade can: they return two hashes, whatever
-        // the bound is. The driver cannot encode their result then.
-        if effects.return_data.len() > context.config.max_return_data as usize {
-            return Err(Halt(
-                "max_return_data is below the runtime's own return data",
-            ));
-        }
         Ok((effects, input_hash))
     }
 

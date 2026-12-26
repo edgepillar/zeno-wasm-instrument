@@ -195,6 +195,7 @@ impl Default for Limits {
 /// the input belongs to it.
 struct Executed {
     record: Record,
+    config: RuntimeConfig,
     effects: Effects,
     input_hash: Hash,
     deposit: (AssetId, U256),
@@ -258,6 +259,7 @@ fn execute(
     Ok(Executed {
         check_bytes: check_bytes + record.encode().len() as u64,
         record,
+        config: context.config,
         effects,
         input_hash,
         deposit: match input {
@@ -361,12 +363,14 @@ impl Open {
         }
     }
 
-    fn push(&mut self, mut executed: Executed, after: Hash) {
+    fn push(&mut self, mut executed: Executed, after: Hash) -> Result<(), Halt> {
         let before = *self.roots.last().expect("the first root is there");
         let index = executed.record.input_index;
-        executed.record.result = executed.effects.result(index, [before, after]);
+        let effects = &executed.effects;
+        executed.record.result = effects.result(&executed.config, index, [before, after])?;
         self.roots.push(after);
         self.inputs.push(executed);
+        Ok(())
     }
 
     fn close(self, domain: u32, executor: Address, batch: u64) -> Result<Batch, Halt> {
@@ -504,7 +508,7 @@ impl Driver {
             }
             totals = sum;
             let after = Rc::make_mut(&mut self.store).apply(&executed.effects.writes)?;
-            open.push(executed, after);
+            open.push(executed, after)?;
         }
         if open.inputs.is_empty() {
             return Ok(None);
@@ -553,7 +557,7 @@ pub fn replay(
             tree.write(path, value.as_deref())?;
         }
         root = tree.root();
-        open.push(executed, root);
+        open.push(executed, root)?;
     }
     let batch = open.close(domain, executor, batch)?;
     if batch.bundle != bundle {

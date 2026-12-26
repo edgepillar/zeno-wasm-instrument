@@ -58,13 +58,17 @@ fn asset(random: &mut Random) -> [u8; 32] {
 }
 
 /// Sorted without a pair that is equal, except now and then.
-fn order<T, K: Ord>(random: &mut Random, list: &mut Vec<T>, key: impl Fn(&T) -> K) {
+fn order<T: Clone, K: Ord>(random: &mut Random, list: &mut Vec<T>, key: impl Fn(&T) -> K) {
     list.sort_by_key(&key);
     if random.chance(95) {
         list.dedup_by_key(|item| key(item));
     } else if list.len() > 1 {
         let at = random.below(list.len() - 1);
-        list.swap(at, at + 1);
+        if random.chance(50) {
+            list.swap(at, at + 1);
+        } else {
+            list[at + 1] = list[at].clone();
+        }
     }
 }
 
@@ -88,7 +92,11 @@ fn small(random: &mut Random) -> RuntimeConfig {
 fn record(random: &mut Random, config: &RuntimeConfig, index: u64, full: bool) -> Record {
     let mut input = bytes(random, 33);
     let mut chunks = None;
-    if random.chance(30) {
+    if !full {
+        // As many records as a bundle may have, or a few more, with nothing in
+        // them to refuse.
+        input[0] = 0;
+    } else if random.chance(30) {
         input[0] = 8;
         let total = near(random, config.max_chunked_payload as usize);
         let len = if random.chance(5) {
