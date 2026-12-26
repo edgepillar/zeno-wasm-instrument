@@ -101,7 +101,11 @@ impl<'a> Module<'a> {
     }
 }
 
-fn split_sections(mut reader: Reader<'_>) -> Result<Vec<(u8, &[u8])>> {
+/// The id and the payload of each section, in the order Core 1.0 wants.
+pub(crate) fn sections_of(module: &[u8]) -> Result<Vec<(u8, &[u8])>> {
+    let rest = module.strip_prefix(b"\0asm").ok_or(Reject::BadMagic)?;
+    let rest = rest.strip_prefix(&[1, 0, 0, 0]).ok_or(Reject::BadVersion)?;
+    let mut reader = Reader::new(rest);
     let mut sections: Vec<(u8, &[u8])> = Vec::new();
     while let Ok(id) = reader.byte() {
         let len = reader.u32().map_err(|reason| match reason {
@@ -141,10 +145,7 @@ pub fn validate(source: &[u8]) -> Result<Module<'_>> {
     if source.len() > MAX_CODE_SIZE {
         return Err(Reject::ModuleTooLarge);
     }
-    let rest = source.strip_prefix(b"\0asm").ok_or(Reject::BadMagic)?;
-    let rest = rest.strip_prefix(&[1, 0, 0, 0]).ok_or(Reject::BadVersion)?;
-
-    let sections = split_sections(Reader::new(rest))?;
+    let sections = sections_of(source)?;
     let mut seen = Seen::default();
     // The required exports are checked where the export section belongs, so a
     // module without them is refused for that and not for a later section.

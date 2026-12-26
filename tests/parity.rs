@@ -4,14 +4,13 @@
 
 #[path = "../examples/corpus/mod.rs"]
 mod corpus;
-#[path = "../examples/engine/mod.rs"]
-mod engine;
 
 use std::{fs, path::PathBuf};
 
 use sha3::{Digest, Sha3_256};
 use wasmparser::{Operator, Parser, Payload, ValidPayload, Validator, WasmFeatures};
 use zeno_wasm_instrument::{Reject, derive};
+use zeno_wasm_runtime::engine;
 
 fn artifact(name: &str) -> Vec<u8> {
     let docs = std::env::var_os("ZENO_DOCS").expect("set ZENO_DOCS to a checkout of zeno-docs");

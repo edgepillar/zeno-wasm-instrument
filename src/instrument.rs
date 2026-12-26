@@ -24,7 +24,9 @@ const EXIT: u32 = 2;
 const GROW: u32 = 3;
 const GAS_GET: u32 = 4;
 const GAS_SET: u32 = 5;
-const HELPERS: u32 = 6;
+pub(crate) const HELPERS: u32 = 6;
+/// The appended globals: the gas counter, the call depth and the live slots.
+pub(crate) const GLOBALS: u32 = 3;
 
 fn put_u32(out: &mut Vec<u8>, mut value: u32) {
     while value > 0x7F {
@@ -140,8 +142,8 @@ impl Module<'_> {
         put_u32(&mut memory, max_pages);
         put_section(&mut out, 5, &memory);
 
-        // The gas counter, the call depth and the live slots. None is exported.
-        let (gas_global, mut globals) = grown(6, 3)?;
+        // None of the three is exported.
+        let (gas_global, mut globals) = grown(6, GLOBALS)?;
         globals.extend_from_slice(&[I64, 1, 0x42, 0, 0x0B]);
         globals.extend_from_slice(&[I32, 1, 0x41, 0, 0x0B]);
         globals.extend_from_slice(&[I32, 1, 0x41, 0, 0x0B]);

@@ -2,6 +2,8 @@
 
 The module validator and the instrumenter of [zeno-executor](https://github.com/Zeno-L2/zeno-executor) in Rust, with the checks that compare them with the Go code byte for byte.
 
+[`runtime/`](runtime/README.md) is the next layer on top of it: what the executor does with a whole input, from its encoding to its receipt.
+
 A deployed contract's `CodeHash` is the SHA3-256 of its instrumented module. A Rust state transition function, in a worker or in a zkVM guest, therefore has to produce the same instrumented bytes as the Go executor. [R14 § 7](https://github.com/Zeno-L2/zeno-docs/blob/main/research/proving/R14-wasmi-runtime-configuration.md) in zeno-docs lists what fixes those bytes. This is the port it asks for, for release 0.1.1 and `metering_version = 1`.
 
 ```rust
@@ -16,11 +18,12 @@ let instrumented = zeno_wasm_instrument::derive(source, |module| engine_accepts(
 | `src/reader.rs` | `leb128.go` and `binary.go` |
 | `src/frame.rs` | `frame.go` |
 | `src/instrument.rs` | `instrument.go` |
+| `src/shape.rs` | `ShapeOf` of `instrument.go`: the counts a call pays for before its module loads |
 | `src/gas.rs` | the opcode costs of `wasm-gas-table-v1.json` |
 
 ## What is compared
 
-Everything below is against zeno-executor `f229340` (tag `zeno-exec-v0.1.1`) and the artifacts of zeno-docs `dfd12b8`, with wasmi 2.0.6 as the engine under the configuration of R14 § 1. The counts are from [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/51933370197) on GitHub, at `b5cd086`. The library has not changed since.
+Everything below is against zeno-executor `f229340` (tag `zeno-exec-v0.1.1`) and the artifacts of zeno-docs `dfd12b8`, with wasmi 2.0.6 as the engine under the configuration of R14 § 1. The counts are from [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/51933370197) on GitHub, at `b5cd086`. The library has got `Shape` since and has not changed otherwise.
 
 | Check | Result |
 |---|---|
@@ -69,8 +72,8 @@ i64.extend_i32_s
 export ZENO_DOCS=<checkout of zeno-docs>
 export ZENO_EXECUTOR=<checkout of zeno-executor at f229340>
 
-cargo test --release   # the published hashes, the gas table and the frame sizes
-./check.sh             # both pipelines and both engines, a few minutes
+cargo test --release --workspace   # the published hashes and vectors, the gas table, the frame sizes
+./check.sh             # both pipelines, both engines and both runtimes, a few minutes
 ./check.sh 1500000 20000 500000   # the numbers above
 ```
 
@@ -85,4 +88,4 @@ cargo test --release   # the published hashes, the gas table and the frame sizes
 
 ## Licence
 
-The library is a port of code in zeno-executor, which has no licence file yet. Whatever licence that repository gets applies to the port as well. The generator, the checks and everything else here may be used under the MIT licence.
+Both libraries are ports of code in zeno-executor, which has no licence file yet. Whatever licence that repository gets applies to the ports as well. The generator, the checks and everything else here may be used under the MIT licence.

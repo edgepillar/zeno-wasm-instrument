@@ -5,20 +5,22 @@ edition = "2024"
 description = "The module validator and instrumenter of zeno-executor 0.1.1 in Rust"
 publish = false
 
-# The library has no dependency. The engine and the hash belong to the checks.
+[workspace]
+members = ["runtime"]
+
+# The library has no dependency. The engine and the hash belong to the checks,
+# and the engine is the one the runtime uses.
 [dependencies]
 
 [dev-dependencies]
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 sha3 = "=0.10.8"
-wasmi = { version = "=2.0.6", default-features = false, features = [
-    "std", "validate", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections",
-] }
 wasmparser = { version = "=0.228.0", default-features = false, features = [
     "features", "validate", "prefer-btree-collections",
 ] }
+zeno-wasm-runtime = { path = "runtime" }
 
-# This crate keeps its overflow checks when the comparisons run.
+# Both crates keep their overflow checks when the comparisons run.
 [profile.release]
 debug-assertions = true
 overflow-checks = true

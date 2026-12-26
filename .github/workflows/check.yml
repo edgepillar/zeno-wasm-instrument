@@ -14,6 +14,9 @@ on:
       unknown:
         description: How many modules with operands of unknown type
         default: "100000"
+      worlds:
+        description: How many sequences of inputs
+        default: "10000"
 
 permissions:
   contents: read
@@ -61,11 +64,12 @@ jobs:
       # The library must build where there is no standard library.
       - run: cargo build --locked --lib --target wasm32v1-none
         working-directory: crate
-      - run: cargo test --release --locked
+      - run: cargo test --release --locked --workspace
         working-directory: crate
-      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN"
+      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS"
         working-directory: crate
         env:
           MUTANTS: ${{ inputs.mutants || '300000' }}
           GENERATED: ${{ inputs.generated || '5000' }}
           UNKNOWN: ${{ inputs.unknown || '100000' }}
+          WORLDS: ${{ inputs.worlds || '10000' }}
