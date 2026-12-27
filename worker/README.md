@@ -30,6 +30,16 @@ Four things R13 leaves open came up here, and more [on the executor's side](http
 
 Not here: `PublicOutputs` and the witness file for a guest, the submitter's share of layer-two fees, which the WASM runtime does not have, and a state that is larger than memory.
 
+**Size.** `cargo run --release -p zeno-wasm-worker --example size -- <leaves> <bytes per value> <directory>` measures what a state costs. With 500 000 leaves of 32 bytes on a laptop:
+
+| | This worker | The Go executor |
+|---|---|---|
+| Memory | 214 MiB | 194 MiB live, before the garbage collector's share |
+| Loading it | 4.1 s | 6.3 s |
+| Making a batch durable | what the batch wrote | the whole state, 0.5 s per commit |
+
+So the state is in memory in both, and a database can wait until a domain has several million leaves.
+
 ## What is compared
 
 - **Batches.** `go/sessions_test.go` is a small domain worker. It takes the [sequences of admitted inputs](../runtime/README.md#what-is-compared), gives each input a momentum of its own with the caps in its state, and lets the Go driver make the batches. The worker has to give the same commitment, bundle and receipts, put together from its frames. On the way batches are given up, cut in two, sent too many inputs, accepted late, and begun on roots that are gone. The process is killed and has to come back at the last accepted root. Values and proofs under any held root have to hold for `common/trie`. When L1 is read wrongly, in any of six ways, the worker has to refuse it.
