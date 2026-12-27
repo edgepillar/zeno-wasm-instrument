@@ -12,11 +12,12 @@
 //! | `End` → `BatchResult` | index of the last input → root after it, receipt root, outbox root, asset flows, fees, input chain after it |
 //! | `Accept` → `Accepted` | a root, durable once it is answered |
 //! | `Read` → `Value`, `Prove` → `Proofs` | a root and paths |
+//! | `Progress` | nothing, before `Hello` and `Accepted`: a large state takes a while |
 //! | `Failed` | a kind and a message, in the place of any answer |
 //!
-//! R13 names all of these but `Open` and `Accepted`: the worker has to know where
-//! its state is before it can say `Hello`, and the domain worker when a root is
-//! durable.
+//! R13 names all of these but `Open`, `Accepted` and `Progress`: the worker has to
+//! know where its state is before it can say `Hello`, the domain worker when a root
+//! is durable, and whoever watches over both that the worker is not stuck.
 
 use std::{
     cell::RefCell,
@@ -61,6 +62,7 @@ const ACCEPTED: u8 = 0x87;
 const VALUE: u8 = 0x88;
 const PROOFS: u8 = 0x89;
 const FAILED: u8 = 0x8A;
+const PROGRESS: u8 = 0x8B;
 
 /// No frame has more than one item of 1 MiB.
 pub const MAX_FRAME: usize = 2 << 20;
@@ -330,6 +332,7 @@ impl<R: Read, W: Write> Worker<R, W> {
             let mut durable = self.log.append(&root, &writes, &deployed);
             self.roots.accept(&root, writes);
             if durable.is_ok() && self.log.is_long() {
+                self.channel.send(PROGRESS, &[])?;
                 let modules = self.modules.0.borrow();
                 durable = self.log.compact(self.roots.store(), modules.values());
             }
@@ -425,7 +428,10 @@ pub fn serve(channel: Channel<impl Read, impl Write>, open: &[u8]) -> u8 {
         eprintln!("{name}: this program refuses the network");
         return EXIT_CONFIG;
     };
-    let (log, contents) = match Log::open(&opening.directory, opening.domain, &network) {
+    // When nobody hears it, nobody waits either, and the answer to `Open` fails.
+    let progress = || drop(channel.send(PROGRESS, &[]));
+    let opened = Log::open(&opening.directory, opening.domain, &network, progress);
+    let (log, contents) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             eprintln!("{name}: the state cannot be opened: {error}");

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zeno_wasm_runtime::{Hash, Store, Writes, sha3};
+use zeno_wasm_runtime::{EMPTY, Hash, Store, Writes, sha3};
 use zeno_wasm_worker::log::{Contents, Log};
 
 /// A directory that goes with the test.
@@ -31,7 +31,7 @@ impl Drop for Directory {
 }
 
 fn open(directory: &Path) -> Result<(Log, Contents), String> {
-    Log::open(directory, 7, "testnet").map_err(|error| error.to_string())
+    Log::open(directory, 7, "testnet", || {}).map_err(|error| error.to_string())
 }
 
 fn path(n: u8) -> Hash {
@@ -148,8 +148,8 @@ fn only_one_process_and_one_domain_open_a_log() {
     assert!(open(&directory.0).is_err());
     drop(held);
     assert!(open(&directory.0).is_ok());
-    assert!(Log::open(&directory.0, 8, "testnet").is_err());
-    assert!(Log::open(&directory.0, 7, "othernet").is_err());
+    assert!(Log::open(&directory.0, 8, "testnet", || {}).is_err());
+    assert!(Log::open(&directory.0, 7, "othernet", || {}).is_err());
 }
 
 #[test]
@@ -190,4 +190,33 @@ fn a_long_log_becomes_one_entry() {
         assert_eq!(contents.modules, modules);
         assert_eq!(contents.dropped, 0);
     }
+}
+
+/// A large state says on the way that it is still loading, in one entry or in many.
+#[test]
+fn a_large_state_loads_with_progress() {
+    let directory = Directory::new("progress");
+    let (mut log, _) = open(&directory.0).unwrap();
+    let mut state = Store::default();
+    let mut root = EMPTY;
+    // 40 000 small values count as 512 bytes each, and ten large ones as 1 MiB.
+    for (from, len, size) in [(0u32, 40_000, 3), (40_000, 10, 1 << 20)] {
+        let list: Vec<_> = (from..from + len)
+            .map(|n| (sha3(&[&n.to_be_bytes()]), Some(vec![n as u8; size])))
+            .collect();
+        root = state.apply(&list).unwrap();
+        log.append(&root, &list.into_iter().collect(), &[]).unwrap();
+    }
+    let steps = |directory: &Path| {
+        let mut steps = 0;
+        let (log, contents) = Log::open(directory, 7, "testnet", || steps += 1).unwrap();
+        assert_eq!(contents.state.tree().root(), root);
+        (steps, log)
+    };
+    drop(log);
+    let (seen, mut log) = steps(&directory.0);
+    assert_eq!(seen, 2 + 1);
+    log.compact(&state, [].iter()).unwrap();
+    drop(log);
+    assert_eq!(steps(&directory.0).0, 3);
 }

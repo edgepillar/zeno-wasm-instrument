@@ -29,6 +29,10 @@ const HEAD: usize = 16 + 4 + 32;
 const GONE: u32 = u32::MAX;
 /// A log is written anew when it is longer than this and most of it is history.
 const COMPACT_ABOVE: u64 = 64 << 20;
+/// Whoever waits for a log to open hears of it after this much of the state.
+const STEP: usize = 8 << 20;
+/// What a write takes at least: the tree does work for each, however short it is.
+const LEAST: usize = 512;
 
 pub struct Log {
     directory: PathBuf,
@@ -57,7 +61,13 @@ fn damaged(what: &str) -> io::Error {
 
 impl Log {
     /// Opens the log of a domain, or starts one. Nobody else may have it open.
-    pub fn open(directory: &Path, domain: u32, network: &str) -> io::Result<(Self, Contents)> {
+    /// Calls `progress` after every `STEP` of the state it loads.
+    pub fn open(
+        directory: &Path,
+        domain: u32,
+        network: &str,
+        mut progress: impl FnMut(),
+    ) -> io::Result<(Self, Contents)> {
         fs::create_dir_all(directory)?;
         let mut head = [0; HEAD];
         head[..16].copy_from_slice(MAGIC);
@@ -89,7 +99,7 @@ impl Log {
             if sha3(&[&last, body]) != sum {
                 break;
             }
-            (contents.read(body))
+            (contents.read(body, &mut progress))
                 .map_err(|Malformed| damaged("an entry of the log is malformed"))?;
             (last, rest) = (sum, behind);
         }
@@ -200,17 +210,23 @@ fn entry(bytes: &[u8]) -> Option<(&[u8], Hash, &[u8])> {
 }
 
 impl Contents {
-    fn read(&mut self, body: &[u8]) -> Result<(), Malformed> {
+    fn read(&mut self, body: &[u8], progress: &mut impl FnMut()) -> Result<(), Malformed> {
         let mut reader = Reader(body);
-        let root = reader.array()?;
-        let mut writes = Vec::new();
+        let root: Hash = reader.array()?;
+        let (mut writes, mut size) = (Vec::new(), 0);
         for _ in 0..reader.u32()? {
             let path = reader.array()?;
             let value = match reader.u32()? {
                 GONE => None,
                 len => Some(reader.take(len as usize)?.to_vec()),
             };
+            size += LEAST.max(value.as_ref().map_or(0, Vec::len));
             writes.push((path, value));
+            if size >= STEP {
+                self.state.apply(&writes).map_err(|_| Malformed)?;
+                (writes, size) = (Vec::new(), 0);
+                progress();
+            }
         }
         for _ in 0..reader.u32()? {
             self.modules.push(reader.bytes(u32::MAX)?.to_vec());
