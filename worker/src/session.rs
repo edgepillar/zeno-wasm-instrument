@@ -332,9 +332,9 @@ impl<R: Read, W: Write> Worker<R, W> {
             let mut durable = self.log.append(&root, &writes, &deployed);
             self.roots.accept(&root, writes);
             if durable.is_ok() && self.log.is_long() {
-                self.channel.send(PROGRESS, &[])?;
                 let modules = self.modules.0.borrow();
-                durable = self.log.compact(self.roots.store(), modules.values());
+                let progress = || drop(self.channel.send(PROGRESS, &[]));
+                durable = (self.log).compact(self.roots.store(), modules.values(), progress);
             }
             if let Err(error) = durable {
                 let why = format!("the log cannot be written: {error}");

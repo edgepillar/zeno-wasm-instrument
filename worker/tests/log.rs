@@ -170,7 +170,7 @@ fn a_long_log_becomes_one_entry() {
             let new = if n == 0 { &modules[..] } else { &[] };
             log.append(&root, &writes, new).unwrap();
             if log.is_long() {
-                log.compact(&state, modules.iter()).unwrap();
+                log.compact(&state, modules.iter(), || {}).unwrap();
                 compacted += 1;
                 assert!(!log.is_long());
             }
@@ -216,7 +216,9 @@ fn a_large_state_loads_with_progress() {
     drop(log);
     let (seen, mut log) = steps(&directory.0);
     assert_eq!(seen, 2 + 1);
-    log.compact(&state, [].iter()).unwrap();
+    let mut written = 0;
+    log.compact(&state, [].iter(), || written += 1).unwrap();
+    assert_eq!(written, 2);
     drop(log);
     assert_eq!(steps(&directory.0).0, 3);
 }

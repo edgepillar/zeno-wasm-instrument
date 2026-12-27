@@ -29,7 +29,7 @@ const HEAD: usize = 16 + 4 + 32;
 const GONE: u32 = u32::MAX;
 /// A log is written anew when it is longer than this and most of it is history.
 const COMPACT_ABOVE: u64 = 64 << 20;
-/// Whoever waits for a log to open hears of it after this much of the state.
+/// Whoever waits for a log to be read or written anew hears of it after this much.
 const STEP: usize = 8 << 20;
 /// What a write takes at least: the tree does work for each, however short it is.
 const LEAST: usize = 512;
@@ -139,10 +139,12 @@ impl Log {
     }
 
     /// Writes the whole state into a new file and puts it in the place of this one.
+    /// Calls `progress` after every `STEP` it wrote.
     pub fn compact<'a>(
         &mut self,
         state: &Store,
         modules: impl Iterator<Item = &'a Vec<u8>>,
+        mut progress: impl FnMut(),
     ) -> io::Result<()> {
         let first: Hash = self.head[HEAD - 32..].try_into().expect("32 bytes");
         let values = state.values().iter();
@@ -155,7 +157,10 @@ impl Log {
         file.try_lock()
             .map_err(|_| damaged("another process has the log open"))?;
         file.write_all(&self.head)?;
-        file.write_all(&entry)?;
+        for part in entry.chunks(STEP) {
+            file.write_all(part)?;
+            progress();
+        }
         file.sync_all()?;
         fs::rename(&path, self.directory.join(NAME))?;
         sync(&file, &self.directory)?;
