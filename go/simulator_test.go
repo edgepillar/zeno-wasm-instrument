@@ -155,18 +155,23 @@ func spoil(m simipc.Message, how int) []byte {
 	return frame
 }
 
-const spoils = 13
+// The first cuts of them are no whole frame.
+const cuts, spoils = 3, 13
 
-// ends writes the last bytes of a gateway and waits for the exit status.
-func ends(s side, bytes []byte) int {
+// ends writes the last bytes of a gateway and waits for the exit status. A
+// simulator that goes on after a whole frame is told apart from one that ends by
+// itself. The gateway never closes one direction alone, and neither does this:
+// macOS sometimes does not wake a reader then.
+func ends(s side, bytes []byte, how int) int {
 	_, _ = s.conn.Write(bytes)
-	if c, ok := s.conn.(*net.UnixConn); ok {
-		_ = c.CloseWrite()
+	goesOn := false
+	if how >= cuts {
+		n, _ := s.conn.Read(make([]byte, 1))
+		goesOn = n > 0
 	}
-	rest, _ := io.ReadAll(s.conn)
 	code := s.end()
-	if len(rest) != 0 {
-		return -1
+	if goesOn {
+		return -code - 1
 	}
 	return code
 }
@@ -176,8 +181,13 @@ func TestSimulatorsRefuse(t *testing.T) {
 		return simipc.Config{DomainID: 7, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig()}
 	}
 	frames := map[string][]byte{}
-	for how := range spoils {
+	for how := cuts; how < spoils; how++ {
 		frames[fmt.Sprintf("config %d", how)] = spoil(config(), how)
+	}
+	for how := range cuts {
+		if g, r := ends(goSide(t), spoil(config(), how), how), ends(rustSide(t), spoil(config(), how), how); g != r {
+			t.Errorf("a configuration cut short: Go ends with %d, Rust with %d", g, r)
+		}
 	}
 	raw := func(change func([]byte) []byte) []byte {
 		var b bytes.Buffer
@@ -209,7 +219,6 @@ func TestSimulatorsRefuse(t *testing.T) {
 		var ready [2]bool
 		for i, s := range [2]side{goSide(t), rustSide(t)} {
 			_, _ = s.conn.Write(frame)
-			_ = s.conn.(*net.UnixConn).CloseWrite()
 			m, err := simipc.ReadFromSimulator(s.conn)
 			ready[i] = err == nil && m.Type() == simipc.TypeReady
 			codes[i] = s.end()
@@ -403,7 +412,7 @@ func TestSimulators(t *testing.T) {
 					}
 					said = append(said, m)
 					if len(said)-1 == hostile {
-						exits[i] = ends(s, spoil(answer, how))
+						exits[i] = ends(s, spoil(answer, how), how)
 						return append(said, simipc.Failed{Message: fmt.Sprint(exits[i])})
 					}
 					if err := simipc.WriteMessage(s.conn, answer); err != nil {
