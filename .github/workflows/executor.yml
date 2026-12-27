@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  EXECUTOR: 6a05dce805cf461d4dcf7dd44b24eddc1dea576a
+  EXECUTOR: a96852132893a78a18c908efa4e0a393567ba245
   GO_ZENON: 1622f4339e3aa6729714234dab002cdc5d946d0c
   STF_WORKER: ${{ github.workspace }}/crate/target/release/zeno-wasm-worker
 
@@ -64,7 +64,8 @@ jobs:
         if: matrix.part == 0
       - run: STF_WORKER= go test -count=1 -timeout 20m -skip TestSTFWorlds ./runtime
         if: matrix.part == 1
-      - run: mkdir /dev/shm/worlds && TMPDIR=/dev/shm/worlds STF_FIRST=$((PART * 100000 + 1)) go test -count=1 -timeout 40m -run TestSTFWorlds -v ./runtime | grep -v '^20'
+      # Every other part has reorgs one right after the other.
+      - run: mkdir /dev/shm/worlds && TMPDIR=/dev/shm/worlds STF_FIRST=$((PART * 100000 + 1)) STF_REORGS=$((PART % 2 * 28 + 7)) go test -count=1 -timeout 40m -run TestSTFWorlds -v ./runtime | grep -v '^20'
         shell: bash
         env:
           PART: ${{ matrix.part }}
