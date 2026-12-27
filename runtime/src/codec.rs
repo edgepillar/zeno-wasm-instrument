@@ -3,6 +3,8 @@
 //! A decoder here says only that bytes are malformed. Every place that reads
 //! them has one outcome for that, whatever is wrong with them.
 
+use alloc::vec::Vec;
+
 use crate::{
     commit::sha3,
     u256::{U256, ZERO},

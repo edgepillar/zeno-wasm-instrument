@@ -1,7 +1,7 @@
 //! Hashes over the outcome of an input: the state root, the roots of the event
 //! and the outbox list, and the receipt.
 
-use std::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use sha3::{Digest, Sha3_256};
 

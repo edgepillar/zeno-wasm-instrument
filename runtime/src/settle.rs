@@ -3,7 +3,11 @@
 //! because the first one that fails decides the status, the gas and the keys in
 //! the witness.
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec,
+    vec::Vec,
+};
 
 use crate::{
     Caps, Effects, Halt, Status,

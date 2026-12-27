@@ -28,6 +28,8 @@ assert_eq!(again.commitment, batch.commitment);
 
 `replay` checks each witness in the bundle against the root, runs the inputs on what the witnesses show, applies the writes to the part of the tree the proofs open, and compares the bundle that comes out with the one it got. It needs two things a bundle does not have: the inputs as L1 admitted them, which `InputRecord::chain` binds to the domain's input chain, and the modules of the contracts they call (`Runtime::add_source`), which are in the bundles of the batches that deployed them.
 
+The library is `no_std` and needs an allocator. It builds for `riscv32imac-unknown-none-elf` and `wasm32v1-none`, with wasmi 2.0.6 in it, and it gives the same bytes where a pointer has 32 bits (see [below](#on-32-bits)).
+
 | File | Follows |
 |---|---|
 | `src/lib.rs` | `wasm.go`, `call.go` and the storage purchase of `quota.go` |
@@ -93,6 +95,12 @@ The vectors notice 60 of the 79. Seven of the 19 they miss end in a halt, which 
 This crate gives the receipt of all 286 vectors there, and with them the vectors notice the nine faults too.
 
 Another 130 faults went into the batches, the tree and the encodings. The tests and the three comparisons notice 126 of them. The other four change nothing that can be observed: `replay` compares the whole bundle in the end, for example, so it refuses a missing witness even when nothing else does.
+
+## On 32 bits
+
+The CI builds both libraries for two targets without a standard library, so no clock, file or map with a random order can be in them, in wasmi neither. It then runs the tests and the three generators on 32-bit Linux and compares every byte they write with the 64-bit build: receipts, results, batches, proofs, verdicts.
+
+This found one fault. A contract gives a host function a pointer and a length, both of 32 bits, and their sum can need 33. On 64 bits the end is behind the memory and the call faults. On 32 bits the sum overflowed, and with overflow checks the runtime panicked. Any contract could do that with an argument of `storage_read`, so the same care is needed wherever such a runtime is built for a 32-bit machine.
 
 ## Two bounds to know about
 

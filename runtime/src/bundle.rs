@@ -1,6 +1,8 @@
 //! What an executor publishes of a batch: each input with the witnesses and the
 //! result of its execution. Follows `internal/codec/bundle.go`.
 
+use alloc::vec::Vec;
+
 use crate::{
     codec::{Input, Malformed, Path, Reader, RuntimeConfig, ensure, put_bytes},
     gas,

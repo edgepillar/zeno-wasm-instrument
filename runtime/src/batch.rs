@@ -4,7 +4,7 @@
 //! `Driver` runs a node that has the whole state. `replay` runs a batch from its
 //! bundle, without any state: the proofs in it show what each input saw.
 
-use std::{collections::BTreeMap, rc::Rc};
+use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 
 use crate::{
     Context, Effects, Halt, Runtime,

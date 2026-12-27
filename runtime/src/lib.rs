@@ -7,8 +7,17 @@
 //!
 //! Above that stand the batches (`Driver`) and their check without a state
 //! (`replay`), and below it the state tree with its proofs (`Tree`).
+//!
+//! The library is `no_std` and needs an allocator: no clock, no file and no map
+//! with a random order can get into it.
 
+#![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::float_arithmetic)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod batch;
 mod bundle;
@@ -23,7 +32,7 @@ mod state;
 mod tree;
 mod u256;
 
-use std::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use codec::Input;
 use settle::{Quota, Settlement};

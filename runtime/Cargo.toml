@@ -6,9 +6,9 @@ description = "What zeno-executor 0.1.1 does with one input of the WASM domain, 
 publish = false
 
 [dependencies]
-sha3 = "=0.10.8"
+sha3 = { version = "=0.10.8", default-features = false }
 wasmi = { version = "=2.0.6", default-features = false, features = [
-    "std", "validate", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections",
+    "validate", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections",
 ] }
 zeno-wasm-instrument = { path = ".." }
 
