@@ -31,16 +31,13 @@ fn main() {
     let start = Instant::now();
     let (mut log, _) = open();
     let mut state = Store::default();
-    let mut slowest = 0.0f64;
     for from in (0..leaves).step_by(1024) {
         let writes: Vec<_> = (from..(from + 1024).min(leaves))
             .map(|n| leaf(n, size))
             .collect();
-        let step = Instant::now();
         let root = state.apply(&writes).unwrap();
         log.append(&root, &writes.into_iter().collect(), &[])
             .unwrap();
-        slowest = slowest.max(step.elapsed().as_secs_f64());
     }
     println!("built in {:.1?}, {} MiB", start.elapsed(), memory());
 
