@@ -2,7 +2,7 @@
 name = "zeno-wasm-worker"
 version = "0.1.0"
 edition = "2024"
-description = "A simulator for the gateway of zeno-executor 0.1.1, on the Rust runtime"
+description = "The process that runs contracts for zeno-executor 0.1.1, on the Rust runtime"
 publish = false
 
 [dependencies]

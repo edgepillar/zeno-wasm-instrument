@@ -2,12 +2,13 @@
 # Compares both crates with zeno-executor: the outcome of the deployment pipeline
 # on every module of three corpora, what calls of the first one do on both
 # engines, what both make of sequences of inputs, the batches of such sequences,
-# the state tree with its proofs, which encodings both accept, and what both
-# simulators say to the gateway.
+# the state tree with its proofs, which encodings both accept, what both simulators
+# say to the gateway, and the batches the worker applies for a domain worker.
 #
 #   ZENO_EXECUTOR=<checkout at f229340> ZENO_DOCS=<checkout> \
 #     ./check.sh [mutants] [generated] [with unknown operands] [worlds] \
-#     [worlds in batches] [worlds for the simulators]
+#     [worlds in batches] [worlds for the simulators] \
+#     [worlds for the worker]
 #
 # go-zenon has to stand where the executor's go.mod looks for it. The checkouts
 # are only read: the Go files are laid over the executor for the build.
@@ -19,6 +20,7 @@ unknown=${3:-100000}
 worlds=${4:-10000}
 batches=${5:-1000}
 simulated=${6:-3000}
+sessions=${7:-500}
 here=$(cd "$(dirname "$0")" && pwd)
 executor=$(cd "${ZENO_EXECUTOR:?set it to a checkout of zeno-executor}" && pwd)
 artifacts=$(cd "${ZENO_DOCS:?set it to a checkout of zeno-docs}" && pwd)/wasm-vm
@@ -38,7 +40,7 @@ print(json.dumps({"Replace": {
     f"{plugin}/zz_outcomes_test.go": f"{go}/outcomes_test.go",
     f"{plugin}/zz_cases_test.go": f"{go}/cases_test.go",
     f"{plugin}/internal/engine/zz_runs_test.go": f"{go}/runs_test.go",
-    **{f"{batch}/zz_{name}_test.go": f"{go}/{name}_test.go" for name in ("batches", "encodings", "trees")},
+    **{f"{batch}/zz_{name}_test.go": f"{go}/{name}_test.go" for name in ("batches", "encodings", "sessions", "trees")},
     f"{executor}/worker/zz_simulator_test.go": f"{go}/simulator_test.go",
     f"{executor}/internal/gateway/zz_simulator_test.go": f"{go}/simulator_gateway_test.go",
 }}))
@@ -74,6 +76,10 @@ export SIMULATOR=$here/target/release/zeno-wasm-worker
 CASES_FILE=$work/pipe go_test 'TestSimulators.*' ./worker
 wait $!
 go_test 'TestRustSimulator.*' ./internal/gateway
+export WORKER=$SIMULATOR
+"$examples/cases" admitted 0 "$sessions" > "$work/pipe" &
+BATCHES_FILE=$work/pipe go_test 'TestSessions.*' ./internal/batch
+wait $!
 
 export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases
 go_test TestRuns ./plugins/wasm/internal/engine

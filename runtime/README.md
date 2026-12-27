@@ -36,7 +36,8 @@ The library is `no_std` and needs an allocator. It builds for `riscv64imac-unkno
 | `src/deployer.rs` | `deployer.go`, `deploy.go` |
 | `src/engine.rs` | `internal/engine`: the host functions, the gas they take, the kind of outcome |
 | `src/settle.rs` | `effects.go`, `custody.go`, `quota.go`, `deposit.go` |
-| `src/batch.rs` | `driver.go`, `builder.go` and `withdrawals.go` of `internal/batch`: where a batch ends, its commitment, the proofs of its withdrawals. `replay` has no counterpart in Go |
+| `src/batch.rs` | `driver.go`, `builder.go` and `withdrawals.go` of `internal/batch`: where a batch ends, its commitment, the proofs of its withdrawals. `Session`, a batch that somebody else ends, and `replay` have no counterpart in Go |
+| `src/l1.rs` | the withdrawal caps in the state of L1, and the momentum hash that vouches for them: `chain/nom/momentum_header.go` of go-zenon, `internal/settlement` |
 | `src/tree.rs` | `common/trie` of go-zenon: the `smt-v2` tree, its proofs, and the part of a tree a set of proofs opens |
 | `src/state.rs` | `internal/state`: the store, what an input observed, and a state made of witnesses |
 | `src/bundle.rs` | `bundle.go` of `internal/codec` |

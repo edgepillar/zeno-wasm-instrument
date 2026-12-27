@@ -1,25 +1,44 @@
 # zeno-wasm-worker
 
-A simulator for the gateway of [zeno-executor](https://github.com/Zeno-L2/zeno-executor) 0.1.1 that runs contracts on the Rust [runtime](../runtime/README.md).
+The process that runs contracts, on the Rust [runtime](../runtime/README.md). It takes the place of the Go code of [zeno-executor](https://github.com/Zeno-L2/zeno-executor) 0.1.1 in two roles, and the first frame on its channel, descriptor 3, says which:
 
-For `zeno_simulate` the gateway starts a process and asks it what an input would do. Until now that is `worker-wasm`, in Go. This program speaks the same protocol, `internal/simipc`, on the same descriptor, so the released gateway can start it in the place of `worker-wasm` without a change. The design of the Rust STF worker ([EXECUTOR.md § 3](https://github.com/Zeno-L2/zeno-docs/blob/main/phase-2/EXECUTOR.md)) keeps this protocol for its simulate mode. The other mode, in which the worker applies batches, is not here.
+- **A simulator for the gateway.** For `zeno_simulate` the gateway starts a process and asks it what an input would do. That is `worker-wasm`, in Go. This program speaks the same protocol, `internal/simipc`, so the released gateway can start it instead without a change.
+- **The STF worker of a domain.** It applies batches for a domain worker and keeps the state. zeno-docs decided this boundary in [R13](https://github.com/Zeno-L2/zeno-docs/blob/main/research/proving/R13-stf-worker-boundary.md) and states it in [EXECUTOR.md § 3](https://github.com/Zeno-L2/zeno-docs/blob/main/phase-2/EXECUTOR.md). The executor of 0.1.1 has no such boundary yet, so only the tests here drive this role.
 
-State, code and withdrawal caps stay with the gateway. The program asks for one at a time and keeps nothing on disk.
-
-| File | Follows |
+| File | Holds |
 |---|---|
-| `src/frame.rs` | `internal/simipc/frame.go` |
-| `src/simulate.rs` | `internal/simipc/messages.go`, `worker/simulate.go` |
+| `src/frame.rs`, `src/channel.rs` | the frames, and a question asked while a contract runs |
+| `src/simulate.rs` | the simulator: `internal/simipc/messages.go`, `worker/simulate.go` |
+| `src/session.rs` | the batches: every message of R13, one frame group per input |
+| `src/roots.rs` | the roots the worker holds: the durable one, and those of batches nobody accepted yet |
+| `src/log.rs` | the durable state |
+
+## Batches
+
+The domain worker sends the inputs one by one and learns at once what each did. So it can end the batch wherever its own rules say, and inputs it sent too much leave no trace. Then:
+
+- **Caps are proven.** A contract that withdraws makes the worker ask for the withdrawal caps. It takes the answer only with the momentum's header, whose hash the input's record has, and a proof of each cap against the state root in it (`runtime/src/l1.rs`). A momentum before version 3 proves nothing: its hash does not cover a state root.
+- **Roots stay pending** until the domain worker accepts one. That one is durable when the worker answers, and every root not built on it is gone.
+- **After a crash** the worker is at the last accepted root. Its log holds as far as its sums do, and what is missing the domain worker catches up from L1.
+
+Three things R13 leaves open came up:
+
+- `Hello` cannot be the first frame. The worker has to know its domain, its network and where its state is, so the domain worker speaks first, with a frame called `Open` here.
+- `Accept` needs an answer, or the domain worker does not know when the root is durable.
+- A root does not name a batch. A batch that takes back what an earlier one wrote leads to a root that was there before, even to the durable one. So the pending roots are a graph and not a chain. Otherwise accepting a root in between would drop a state that later batches stand on.
+
+Not here: `PublicOutputs` and the witness file for a guest, the submitter's share of layer-two fees, which the WASM runtime does not have, and a state that is larger than memory.
 
 ## What is compared
 
+- **Batches.** `go/sessions_test.go` is a small domain worker. It takes the [sequences of admitted inputs](../runtime/README.md#what-is-compared), gives each input a momentum of its own with the caps in its state, and lets the Go driver make the batches. The worker has to give the same commitment, bundle and receipts, put together from its frames. On the way batches are given up, cut in two, sent too many inputs, accepted late, and begun on roots that are gone. The process is killed and has to come back at the last accepted root. Values and proofs under any held root have to hold for `common/trie`. When L1 is read wrongly, in any of six ways, the worker has to refuse it.
 - **Behind the released gateway.** `go/simulator_gateway_test.go` runs two tests of the gateway itself with this program: it starts the process, answers it from an indexed domain, and each preview has to equal the batch of the same input.
-- **Against the Go simulator.** `go/simulator_test.go` gives every call and deposit of the [sequences](../runtime/README.md#what-is-compared) to both simulators and compares the questions and the results. In some simulations one question gets no answer, and in some a wrong one: a frame cut short, a field out of its range, the answer to another question. Both have to end alike, with the same exit status.
-- **The configuration.** 101 first frames, good and bad, with the same comparison.
+- **Against the Go simulator.** `go/simulator_test.go` gives every call and deposit of the sequences to both simulators and compares the questions and the results. In some simulations one question gets no answer, and in some a wrong one: a frame cut short, a field out of its range, the answer to another question. Both have to end alike, with the same exit status. The same goes for 101 first frames, good and bad.
+- **The log** is cut at every length and changed in every byte (`tests/log.rs`), and the graph of roots is compared with a list of whole states (`tests/roots.rs`).
 
-`./check.sh` at the root of the repository runs all three.
+`./check.sh` at the root of the repository runs the first three.
 
-## Differences
+## Differences to the Go simulator
 
 - Go asks for the lengths behind a storage quota in the order of the contract's writes, this program in the order of the paths. No result depends on it.
 - The text of a `Failed` message is another one.

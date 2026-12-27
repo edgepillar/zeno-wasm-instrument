@@ -1,20 +1,21 @@
 //! From inputs to a batch: where one ends, what its commitment says and what is
 //! published with it. Follows `internal/batch` of zeno-executor.
 //!
-//! `Driver` runs a node that has the whole state. `replay` runs a batch from its
-//! bundle, without any state: the proofs in it show what each input saw.
+//! `Driver` runs a node that has the whole state. `Session` is one batch whose end
+//! somebody else decides. `replay` runs a batch from its bundle, without any state:
+//! the proofs in it show what each input saw.
 
 use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 
 use crate::{
-    Context, Effects, Halt, Runtime,
+    Caps, Context, Effects, Halt, Runtime,
     bundle::{Bounds, Record, is_chunked},
     codec::{
         Address, AssetId, ExecutionResult, Hash, Input, InputRecord, Malformed, Message, Reader,
         RuntimeConfig, Target, canonical, ensure, put_bytes,
     },
     commit::{list_proofs, list_root, receipt, sha3},
-    state::{Held, Observed, State, Store, Witness, Witnessed},
+    state::{Held, Observed, Overlay, State, Store, Witness, Witnessed, Writes},
     tree::{Claim, Tree},
     u256::{self, U256, ZERO},
 };
@@ -37,7 +38,7 @@ pub struct Admitted {
     pub used_plasma: u64,
     /// What the input paid on L1.
     pub fee: U256,
-    /// What Settlement lets a batch withdraw, by asset.
+    /// What Settlement lets a batch withdraw, by asset. A `Session` asks elsewhere.
     pub caps: BTreeMap<AssetId, U256>,
 }
 
@@ -208,15 +209,15 @@ struct Executed {
 /// Runs one input and proves every key it looked at or writes.
 fn execute(
     runtime: &mut Runtime,
-    state: &Rc<dyn State>,
+    state: Rc<dyn State>,
     tree: &Tree,
     admitted: &Admitted,
+    caps: &dyn Caps,
 ) -> Result<Executed, Halt> {
     let Admitted {
         context,
         payload,
         fee,
-        caps,
         ..
     } = admitted;
     let mut observed = Observed::new(state.clone());
@@ -268,7 +269,7 @@ fn execute(
             _ => (ZERO, ZERO),
         },
         fee: *fee,
-        caps: caps.clone(),
+        caps: admitted.caps.clone(),
     })
 }
 
@@ -570,8 +571,8 @@ impl Driver {
             return Ok(None);
         };
         in_time(admitted.context.input_index)?;
-        let state: Rc<dyn State> = self.store.clone();
-        execute(&mut self.runtime, &state, self.store.tree(), &admitted).map(Some)
+        let (state, tree) = (self.store.clone(), self.store.tree());
+        execute(&mut self.runtime, state, tree, &admitted, &admitted.caps).map(Some)
     }
 
     fn add(&mut self, open: &mut Open, executed: Executed) -> Result<(), Halt> {
@@ -583,6 +584,85 @@ impl Driver {
         let batch = open.close(self.domain, self.executor, self.next_batch)?;
         self.next_batch += 1;
         Ok(batch)
+    }
+}
+
+/// One batch on a state that stays as it is. Its inputs run one after the other,
+/// and it ends at any of them: those behind the end leave no trace.
+pub struct Session {
+    state: Overlay,
+    /// The tree after each input, with the one before the first.
+    trees: Vec<Tree>,
+    open: Open,
+    batch: u64,
+}
+
+/// A batch with what it changes.
+pub struct Ended {
+    pub batch: Batch,
+    pub writes: Writes,
+    pub tree: Tree,
+}
+
+impl Session {
+    /// `tree` is the one over the values of `base`.
+    pub fn new(base: Rc<dyn State>, tree: Tree, batch: u64) -> Self {
+        Self {
+            open: Open::new(tree.root()),
+            state: Overlay {
+                base,
+                writes: Rc::default(),
+            },
+            trees: vec![tree],
+            batch,
+        }
+    }
+
+    /// How many inputs ran.
+    pub fn inputs(&self) -> usize {
+        self.open.inputs.len()
+    }
+
+    /// Runs the next input. The record is the one of the bundle.
+    pub fn apply(
+        &mut self,
+        runtime: &mut Runtime,
+        admitted: &Admitted,
+        caps: &dyn Caps,
+    ) -> Result<(&Record, Vec<u8>), Halt> {
+        if self.open.last() >= Some(admitted.context.input_index) {
+            return Err(Halt("the inputs of a batch are not in their order"));
+        }
+        let mut tree = self.trees.last().expect("the first one is there").clone();
+        let executed = execute(runtime, Rc::new(self.state.clone()), &tree, admitted, caps)?;
+        let writes = Rc::make_mut(&mut self.state.writes);
+        for (path, value) in &executed.effects.writes {
+            tree.write(path, value.as_deref())?;
+            writes.insert(*path, value.clone());
+        }
+        let index = admitted.context.input_index;
+        let receipt = receipt(index, &executed.input_hash, self.batch, &executed.effects);
+        self.open.push(executed, tree.root())?;
+        self.trees.push(tree);
+        let last = self.open.inputs.last().expect("it was just added");
+        Ok((&last.record, receipt))
+    }
+
+    /// Ends the batch at the input with the index `last`.
+    pub fn end(mut self, domain: u32, executor: Address, last: u64) -> Result<Ended, Halt> {
+        let mut inputs = self.open.inputs.iter();
+        let Some(at) = inputs.position(|input| input.record.input_index == last) else {
+            return Err(Halt("the batch ends at an input it does not have"));
+        };
+        self.open.inputs.truncate(at + 1);
+        let writes: Writes = (self.open.inputs.iter())
+            .flat_map(|input| input.effects.writes.iter().cloned())
+            .collect();
+        Ok(Ended {
+            batch: self.open.close(domain, executor, self.batch)?,
+            writes,
+            tree: self.trees.swap_remove(at + 1),
+        })
     }
 }
 
@@ -619,7 +699,7 @@ pub fn replay(
         let state: Rc<dyn State> = Rc::new(Witnessed(
             held.map(|witness| (witness.path, witness.held)).collect(),
         ));
-        let executed = execute(runtime, &state, &tree, admitted)?;
+        let executed = execute(runtime, state, &tree, admitted, &admitted.caps)?;
         for (path, value) in &executed.effects.writes {
             tree.write(path, value.as_deref())?;
         }
