@@ -1,4 +1,4 @@
-//! Started by the gateway in the place of `worker-wasm`, for simulations only. The
+//! Started by the gateway in the place of `worker-wasm`, or by a domain worker. The
 //! channel is descriptor 3.
 
 use std::{
@@ -11,9 +11,9 @@ fn main() -> ExitCode {
     // knows of it.
     let channel = unsafe { UnixStream::from_raw_fd(3) };
     match channel.try_clone() {
-        Ok(to) => zeno_wasm_worker::simulate::serve(channel, to).into(),
+        Ok(to) => zeno_wasm_worker::serve(channel, to).into(),
         Err(error) => {
-            eprintln!("simulator: descriptor 3 is no channel: {error}");
+            eprintln!("worker: descriptor 3 is no channel: {error}");
             ExitCode::FAILURE
         }
     }

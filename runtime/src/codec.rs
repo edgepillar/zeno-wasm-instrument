@@ -28,6 +28,8 @@ const MAX_CHUNK_DATA: usize = 15_360;
 
 // How wide Settlement lets a domain set its bounds.
 const MAX_CALL_PAYLOAD: u32 = 15 << 10;
+/// What stands before the payload in the longest input.
+const CALL_FIELDS: u32 = 141;
 const MAX_INPUT_GAS: u64 = i64::MAX as u64 - 1;
 const MAX_SIZE: u32 = 1 << 20;
 const MAX_OUTBOX: u16 = 255;
@@ -511,6 +513,26 @@ impl InputRecord {
         out.extend(self.fee);
         out.extend(self.config_hash);
         out
+    }
+
+    /// `Err` also for an input longer than any domain admits. Whether the input is
+    /// canonical is not checked.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut reader = Reader(bytes);
+        let record = Self {
+            input: reader.bytes(CALL_FIELDS + MAX_CALL_PAYLOAD)?.to_vec(),
+            input_index: reader.u64()?,
+            ordinal: reader.u32()?,
+            momentum_height: reader.u64()?,
+            momentum_time: reader.u64()?,
+            momentum_hash: reader.array()?,
+            sender: reader.array()?,
+            used_plasma: reader.u64()?,
+            fee: reader.array()?,
+            config_hash: reader.array()?,
+        };
+        reader.end()?;
+        Ok(record)
     }
 
     /// The value of the domain's input chain after this record.

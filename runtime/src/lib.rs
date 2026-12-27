@@ -27,6 +27,7 @@ mod deployer;
 pub mod engine;
 mod gas;
 mod key;
+mod l1;
 mod settle;
 mod state;
 mod tree;
@@ -39,7 +40,9 @@ use settle::{Quota, Settlement};
 use u256::ZERO;
 use zeno_wasm_instrument::{Shape, derive};
 
-pub use batch::{Admitted, Batch, Commitment, Driver, Flow, Limits, Relayed, relayed, replay};
+pub use batch::{
+    Admitted, Batch, Commitment, Driver, Ended, Flow, Limits, Relayed, Session, relayed, replay,
+};
 pub use bundle::{Bounds, Record};
 pub use codec::{
     Address, AssetId, Event, ExecutionResult, Hash, InputRecord, Malformed, Message, Path, Reader,
@@ -47,7 +50,8 @@ pub use codec::{
 };
 pub use commit::{in_list, list_proofs, receipt, sha3, sidecar, state_root};
 pub use key::path;
-pub use state::{Held, Observed, State, Store, Witness};
+pub use l1::{CapRead, MomentumHeader, cap_path};
+pub use state::{Held, Observed, Overlay, State, Store, Witness, Writes};
 pub use tree::{Claim, EMPTY, Leaf, Refused, Tree};
 pub use u256::U256;
 
@@ -175,6 +179,12 @@ impl Runtime {
     pub fn with_sources(mut self, sources: Rc<dyn Sources>) -> Self {
         self.elsewhere = Some(sources);
         self
+    }
+
+    /// Takes the modules this runtime deployed or was given since the last call, for
+    /// somebody who gives them back through `with_sources`.
+    pub fn take_sources(&mut self) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.sources).into_values().collect()
     }
 
     /// The length of all modules compiled so far. The engine frees none of them

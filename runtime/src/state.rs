@@ -27,6 +27,32 @@ impl State for BTreeMap<Path, Vec<u8>> {
     }
 }
 
+/// Values that replace those of a state. `None` deletes.
+pub type Writes = BTreeMap<Path, Option<Vec<u8>>>;
+
+/// A state with writes over it.
+#[derive(Clone)]
+pub struct Overlay {
+    pub base: Rc<dyn State>,
+    pub writes: Rc<Writes>,
+}
+
+impl State for Overlay {
+    fn len(&self, path: &Path) -> Result<Option<u32>, Halt> {
+        match self.writes.get(path) {
+            Some(value) => Ok(value.as_ref().map(|value| value.len() as u32)),
+            None => self.base.len(path),
+        }
+    }
+
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, Halt> {
+        match self.writes.get(path) {
+            Some(value) => Ok(value.clone()),
+            None => self.base.read(path),
+        }
+    }
+}
+
 /// The whole state: every value, and the tree over them.
 #[derive(Clone, Debug, Default)]
 pub struct Store {
@@ -37,6 +63,10 @@ pub struct Store {
 impl Store {
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    pub fn values(&self) -> &BTreeMap<Path, Vec<u8>> {
+        &self.values
     }
 
     /// Applies the writes of an input and returns the root after them.

@@ -5,7 +5,7 @@
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    io::{self, BufReader, Read, Write},
+    io::{Read, Write},
     rc::Rc,
 };
 
@@ -14,9 +14,14 @@ use zeno_wasm_runtime::{
     Sources, State, U256,
 };
 
-use crate::frame::{self, Broken};
+use crate::{
+    EXIT_BROKEN, EXIT_CONFIG, MAX_COMPILED,
+    channel::{Channel, ensure, whole},
+    frame::Broken,
+    network,
+};
 
-const CONFIG: u8 = 0x41;
+pub const CONFIG: u8 = 0x41;
 const SIMULATE: u8 = 0x42;
 const VALUE: u8 = 0x43;
 const CODE: u8 = 0x44;
@@ -31,81 +36,18 @@ const FAILED: u8 = 0xC6;
 
 /// The longest value or result of any domain, and room for what stands before it.
 const MAX_VALUE: u32 = 1 << 20;
-const MAX_FRAME: usize = (1 << 20) + (1 << 10);
+pub const MAX_FRAME: usize = (1 << 20) + (1 << 10);
 const MAX_MODULE: u32 = 256 << 10;
 /// A call with the longest payload any domain admits.
 const MAX_INPUT: u32 = 141 + (15 << 10);
 const MAX_NETWORK_NAME: usize = 256;
 const MEMORY_LIMITS: std::ops::RangeInclusive<u64> = 768 << 20..=8 << 30;
-/// How much code a runtime compiles before a new one takes its place.
-const MAX_COMPILED: usize = 16 << 20;
-
-/// The channel is at its end, or the configuration is one this program refuses.
-const EXIT_BROKEN: u8 = 1;
-const EXIT_CONFIG: u8 = 78;
-
-const GONE: Halt = Halt("the channel to the gateway is broken");
 
 /// The gateway's end of one simulation.
 struct Gateway<R, W> {
-    from: RefCell<R>,
-    to: RefCell<W>,
-    /// What went wrong. The halt that follows ends the simulation, so there is only
-    /// one.
-    broken: RefCell<Option<Broken>>,
+    channel: Channel<R, W>,
     /// Every value of this simulation, so that no path is asked for twice.
     values: RefCell<BTreeMap<Path, Option<Vec<u8>>>>,
-}
-
-impl<R: Read, W: Write> Gateway<R, W> {
-    fn receive(&self) -> Result<(u8, Vec<u8>), Broken> {
-        frame::read(&mut *self.from.borrow_mut(), MAX_FRAME)
-    }
-
-    fn send(&self, kind: u8, payload: &[u8]) -> Result<(), Broken> {
-        frame::write(&mut *self.to.borrow_mut(), kind, payload)
-    }
-
-    /// Sends a question and reads its answer. `None` is an answer the gateway does
-    /// not have.
-    fn ask<T>(
-        &self,
-        kind: u8,
-        question: &[u8],
-        answer: u8,
-        decode: impl FnOnce(&mut Reader<'_>) -> Result<T, Malformed>,
-    ) -> Result<Option<T>, Halt> {
-        let reply = self.send(kind, question).and_then(|()| self.receive());
-        reply
-            .and_then(|(kind, payload)| match (kind, &payload[..]) {
-                (UNAVAILABLE, []) => Ok(None),
-                (kind, payload) if kind == answer => whole(payload, decode).map(Some),
-                _ => Err(Broken::Malformed("the reply answers another question")),
-            })
-            .map_err(|broken| {
-                // The gateway may leave between two simulations, not inside one.
-                *self.broken.borrow_mut() = Some(match broken {
-                    Broken::Closed => Broken::Io(io::ErrorKind::UnexpectedEof.into()),
-                    broken => broken,
-                });
-                GONE
-            })
-    }
-}
-
-/// Decodes a payload to its last byte.
-fn whole<T>(
-    payload: &[u8],
-    decode: impl FnOnce(&mut Reader<'_>) -> Result<T, Malformed>,
-) -> Result<T, Broken> {
-    let mut reader = Reader(payload);
-    decode(&mut reader)
-        .and_then(|value| reader.end().map(|()| value))
-        .map_err(|Malformed| Broken::Malformed("a payload is malformed"))
-}
-
-fn ensure(holds: bool) -> Result<(), Malformed> {
-    if holds { Ok(()) } else { Err(Malformed) }
 }
 
 /// Bytes behind a flag that says whether there are any.
@@ -125,10 +67,9 @@ impl<R: Read, W: Write> State for Gateway<R, W> {
         if let Some(value) = self.values.borrow().get(path) {
             return Ok(value.clone());
         }
-        let value = self
-            .ask(READ_REQUEST, path, VALUE, |reader| {
-                optional(reader, MAX_VALUE)
-            })?
+        let decode = |reader: &mut Reader<'_>| optional(reader, MAX_VALUE);
+        let value = (self.channel)
+            .ask((READ_REQUEST, path), (VALUE, UNAVAILABLE), decode)?
             .ok_or(Halt("a state read is unavailable"))?;
         self.values.borrow_mut().insert(*path, value.clone());
         Ok(value)
@@ -137,12 +78,14 @@ impl<R: Read, W: Write> State for Gateway<R, W> {
 
 impl<R: Read, W: Write> Sources for Gateway<R, W> {
     fn module(&self, hash: &Hash) -> Result<Option<Vec<u8>>, Halt> {
-        self.ask(CODE_REQUEST, hash, CODE, |reader| {
+        let decode = |reader: &mut Reader<'_>| {
             let module = optional(reader, MAX_MODULE)?;
             ensure(module.as_ref().is_none_or(|module| !module.is_empty()))?;
             Ok(module)
-        })?
-        .ok_or(Halt("the code of a contract is unavailable"))
+        };
+        (self.channel)
+            .ask((CODE_REQUEST, hash), (CODE, UNAVAILABLE), decode)?
+            .ok_or(Halt("the code of a contract is unavailable"))
     }
 }
 
@@ -150,11 +93,13 @@ impl<R: Read, W: Write> Caps for Gateway<R, W> {
     fn max_batch_withdrawals(&self, assets: &[AssetId]) -> Result<Vec<U256>, Halt> {
         let count = assets.len() as u16;
         let question = [&count.to_be_bytes()[..], &assets.concat()].concat();
-        self.ask(CAP_REQUEST, &question, CAPS, |reader| {
+        let decode = |reader: &mut Reader<'_>| {
             ensure(reader.u16()? == count)?;
             assets.iter().map(|_| reader.array()).collect()
-        })?
-        .ok_or(Halt("the withdrawal caps are unavailable"))
+        };
+        (self.channel)
+            .ask((CAP_REQUEST, &question), (CAPS, UNAVAILABLE), decode)?
+            .ok_or(Halt("the withdrawal caps are unavailable"))
     }
 }
 
@@ -225,20 +170,10 @@ fn simulate<R: Read + 'static, W: Write + 'static>(
     Ok(out)
 }
 
-/// Serves simulations until the gateway closes the channel. Returns the exit
-/// status of the process.
-pub fn serve(from: impl Read + 'static, to: impl Write + 'static) -> u8 {
-    let gateway = Rc::new(Gateway {
-        from: RefCell::new(BufReader::new(from)),
-        to: RefCell::new(to),
-        broken: RefCell::new(None),
-        values: RefCell::new(BTreeMap::new()),
-    });
-    let config = gateway.receive().and_then(|(kind, payload)| match kind {
-        CONFIG => whole(&payload, Config::decode),
-        _ => Err(Broken::Malformed("the first frame is no configuration")),
-    });
-    let config = match config {
+/// Serves simulations until the gateway closes the channel. `config` is the first
+/// frame. Returns the exit status of the process.
+pub fn serve(channel: Channel<impl Read + 'static, impl Write + 'static>, config: &[u8]) -> u8 {
+    let config = match whole(config, Config::decode) {
         Ok(config) => config,
         Err(broken) => {
             eprintln!("simulator: no configuration: {broken:?}");
@@ -246,21 +181,22 @@ pub fn serve(from: impl Read + 'static, to: impl Write + 'static) -> u8 {
         }
     };
     let name = format!("simulator {}", config.domain);
-    // Nobody has reviewed this program.
-    let network = match String::from_utf8(config.network) {
-        Ok(network) if network != "mainnet" => network,
-        _ => {
-            eprintln!("{name}: this program refuses the network");
-            return EXIT_CONFIG;
-        }
+    let Some(network) = network(config.network) else {
+        eprintln!("{name}: this program refuses the network");
+        return EXIT_CONFIG;
     };
 
+    let gateway = Rc::new(Gateway {
+        channel,
+        values: RefCell::new(BTreeMap::new()),
+    });
+    let channel = &gateway.channel;
     let new_runtime = || Runtime::new(&network).with_sources(gateway.clone());
     let mut runtime = new_runtime();
     let mut session = || -> Result<(), Broken> {
-        gateway.send(READY, &[])?;
+        channel.send(READY, &[])?;
         loop {
-            let (context, input) = match gateway.receive()? {
+            let (context, input) = match channel.receive()? {
                 (SIMULATE, payload) => {
                     whole(&payload, |reader| decode_input(reader, config.runtime))?
                 }
@@ -268,14 +204,14 @@ pub fn serve(from: impl Read + 'static, to: impl Write + 'static) -> u8 {
             };
             gateway.values.borrow_mut().clear();
             let outcome = simulate(&mut runtime, &gateway, &context, &input);
-            if let Some(broken) = gateway.broken.take() {
+            if let Some(broken) = channel.take_broken() {
                 return Err(broken);
             }
             match outcome {
-                Ok(result) => gateway.send(RESULT, &result)?,
+                Ok(result) => channel.send(RESULT, &result)?,
                 Err(Halt(reason)) => {
                     let len = (reason.len() as u16).to_be_bytes();
-                    gateway.send(FAILED, &[&len, reason.as_bytes()].concat())?;
+                    channel.send(FAILED, &[&len, reason.as_bytes()].concat())?;
                 }
             }
             if runtime.compiled_bytes() > MAX_COMPILED {

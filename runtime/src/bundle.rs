@@ -42,21 +42,8 @@ impl Record {
         let mut out = self.input_index.to_be_bytes().to_vec();
         put_bytes(&mut out, &self.input);
         out.extend((self.witnesses.len() as u32).to_be_bytes());
-        for Witness { path, held, proof } in &self.witnesses {
-            out.extend(path);
-            match held {
-                Held::Absent => out.push(0),
-                Held::Value(value) => {
-                    out.push(1);
-                    put_bytes(&mut out, value);
-                }
-                Held::Digest { len, hash } => {
-                    out.push(2);
-                    out.extend(len.to_be_bytes());
-                    out.extend(hash);
-                }
-            }
-            put_bytes(&mut out, proof);
+        for witness in &self.witnesses {
+            witness.put(&mut out);
         }
         put_bytes(&mut out, &self.result);
         if let Some(chunks) = &self.chunks {
@@ -116,6 +103,32 @@ impl Record {
 /// Whether a record of `input` has the payload beside it.
 pub(crate) fn is_chunked(input: &[u8]) -> bool {
     input.first() == Some(&CHUNKED)
+}
+
+impl Witness {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend(self.path);
+        match &self.held {
+            Held::Absent => out.push(0),
+            Held::Value(value) => {
+                out.push(1);
+                put_bytes(out, value);
+            }
+            Held::Digest { len, hash } => {
+                out.push(2);
+                out.extend(len.to_be_bytes());
+                out.extend(hash);
+            }
+        }
+        put_bytes(out, &self.proof);
+    }
+
+    /// The entry as it stands in a bundle.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.put(&mut out);
+        out
+    }
 }
 
 /// How long the parts of a bundle may be.

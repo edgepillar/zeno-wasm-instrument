@@ -22,6 +22,15 @@ impl From<io::Error> for Broken {
 
 /// Reads a frame of at most `max` bytes behind its length.
 pub fn read(channel: &mut impl Read, max: usize) -> Result<(u8, Vec<u8>), Broken> {
+    read_first(channel, max, |_| max)
+}
+
+/// Reads a frame whose kind says how long it may be, up to `max`.
+pub fn read_first(
+    channel: &mut impl Read,
+    max: usize,
+    max_of: impl Fn(u8) -> usize,
+) -> Result<(u8, Vec<u8>), Broken> {
     let mut head = [0; 4];
     // Nothing at all is the end. A part of a length is not.
     let first = loop {
@@ -35,11 +44,15 @@ pub fn read(channel: &mut impl Read, max: usize) -> Result<(u8, Vec<u8>), Broken
     }
     channel.read_exact(&mut head[first..])?;
     let len = u32::from_be_bytes(head) as usize;
+    let wrong = Broken::Malformed("a frame has no length it may have");
     if len == 0 || len > max {
-        return Err(Broken::Malformed("a frame has no length it may have"));
+        return Err(wrong);
     }
     let mut kind = [0];
     channel.read_exact(&mut kind)?;
+    if len > max_of(kind[0]) {
+        return Err(wrong);
+    }
     let mut payload = vec![0; len - 1];
     channel.read_exact(&mut payload)?;
     Ok((kind[0], payload))
