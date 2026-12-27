@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  EXECUTOR: 7fff634541358c5cbf9e96561968eae4dcb22c7e
+  EXECUTOR: 1576723a5b96f9fcf285860d29a7ec822d401ba4
   GO_ZENON: 1622f4339e3aa6729714234dab002cdc5d946d0c
   STF_WORKER: ${{ github.workspace }}/crate/target/release/zeno-wasm-worker
 
@@ -70,6 +70,44 @@ jobs:
         env:
           PART: ${{ matrix.part }}
           STF_WORLDS: ${{ inputs.worlds || '150' }}
+
+  # The pair of processes on a host that gives each domain a uid, a cgroup and a
+  # network namespace of its own.
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: crate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: edgepillar/zeno-executor
+          ref: ${{ env.EXECUTOR }}
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: digitalSloth/go-zenon
+          ref: ${{ env.GO_ZENON }}
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: zeno/zeno-executor/go.mod
+          cache-dependency-path: zeno/zeno-executor/go.sum
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked -p zeno-wasm-worker
+        working-directory: crate
+      - run: |
+          mkdir bin
+          CGO_ENABLED=0 go build -o bin/worker-wasm ./cmd/worker-wasm
+          CGO_ENABLED=0 go test -c -o bin/worker.test ./worker
+          cp "$STF_WORKER" bin/
+          docker run --rm --init --privileged --cgroupns private -v "$PWD/bin:/b:ro" \
+            -e ISOLATED_WORKER=/b/worker-wasm -e STF_WORKER=/b/zeno-wasm-worker \
+            ubuntu:24.04 /b/worker.test -test.v -test.run TestSTFWorkerIsIsolated
 
   # The executor's test on a live devnet: real nodes, two executors that follow
   # each other, and gateways, all on the worker. It takes about two hours.
