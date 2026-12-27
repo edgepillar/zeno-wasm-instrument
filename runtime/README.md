@@ -26,7 +26,7 @@ assert_eq!(again.commitment, batch.commitment);
 
 `next_batch` ends a batch when it is full. Once L1 has accepted a batch of another executor, `next_batch_to` makes the one that ends at the same input, whatever the limits and the withdrawal caps say.
 
-`replay` checks each witness in the bundle against the root, runs the inputs on what the witnesses show, applies the writes to the part of the tree the proofs open, and compares the bundle that comes out with the one it got. It needs two things a bundle does not have: the inputs as L1 admitted them, which `InputRecord::chain` binds to the domain's input chain, and the modules of the contracts they call (`Runtime::add_source`), which are in the bundles of the batches that deployed them.
+`replay` checks each witness in the bundle against the root, runs the inputs on what the witnesses show, applies the writes to the part of the tree the proofs open, and compares the bundle that comes out with the one it got. It needs two things a bundle does not have: the inputs as L1 admitted them, which `InputRecord::chain` binds to the domain's input chain, and the modules of the contracts they call (`Runtime::add_source` or `with_sources`), which are in the bundles of the batches that deployed them.
 
 The library is `no_std` and needs an allocator. It builds for `riscv64imac-unknown-none-elf` and `wasm32v1-none`, with wasmi 2.0.6 in it, and it gives the same bytes where a pointer has 32 bits (see [below](#on-32-bits)).
 
@@ -66,14 +66,14 @@ Not here: the public outputs of a validity proof, and `recut.go`, which cuts bat
 
 **Encodings.** `examples/encodings.rs` writes bundles, results, commitments, configurations, inputs and list proofs at the edge of every bound, and `go/encodings_test.go` compares which of them the decoders accept.
 
-[This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52013559685) on GitHub, at `f0cf77b`, found no difference in any of the three:
+[This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52068232960) on GitHub, at `8eb9e8f`, found no difference in any of the three:
 
 | Comparison | Size |
 |---|---|
-| Batches, with every kind of input and state | 359 326 inputs in 70 661 batches, 3 548 halts, 20 310 altered bundles |
-| Batches of admitted inputs only | 315 958 inputs in 22 729 batches, no halt, 5 646 altered bundles |
+| Batches, with every kind of input and state | 710 365 inputs in 110 746 batches, 24 176 of them to a given end, 8 862 halts, 31 552 altered bundles |
+| Batches of admitted inputs only | 628 168 inputs in 44 196 batches, 15 359 of them to a given end, no halt, 11 081 altered bundles |
 | Trees | 20 000 trees, 69 829 proofs, 104 802 altered claims |
-| Encodings | 200 000, of which 99 457 are accepted |
+| Encodings | 200 000, of which 97 151 are accepted |
 
 **Deliberate faults.** To see what the vectors and the sequences notice, 81 single faults were put into the code that runs one input, one at a time: a limit moved by one, a check left out, a charge forgotten, a key not read. The sequences of 1 500 worlds differ from the Go code for 79 of them. The other two change nothing that can be observed.
 

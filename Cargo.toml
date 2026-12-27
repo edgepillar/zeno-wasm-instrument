@@ -6,7 +6,7 @@ description = "The module validator and instrumenter of zeno-executor 0.1.1 in R
 publish = false
 
 [workspace]
-members = ["runtime"]
+members = ["runtime", "worker"]
 
 # The library has no dependency. The engine and the hash belong to the checks,
 # and the engine is the one the runtime uses.

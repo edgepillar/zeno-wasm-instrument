@@ -2,11 +2,12 @@
 # Compares both crates with zeno-executor: the outcome of the deployment pipeline
 # on every module of three corpora, what calls of the first one do on both
 # engines, what both make of sequences of inputs, the batches of such sequences,
-# the state tree with its proofs, and which encodings both accept.
+# the state tree with its proofs, which encodings both accept, and what both
+# simulators say to the gateway.
 #
 #   ZENO_EXECUTOR=<checkout at f229340> ZENO_DOCS=<checkout> \
 #     ./check.sh [mutants] [generated] [with unknown operands] [worlds] \
-#     [worlds in batches]
+#     [worlds in batches] [worlds for the simulators]
 #
 # go-zenon has to stand where the executor's go.mod looks for it. The checkouts
 # are only read: the Go files are laid over the executor for the build.
@@ -17,6 +18,7 @@ generated=${2:-5000}
 unknown=${3:-100000}
 worlds=${4:-10000}
 batches=${5:-1000}
+simulated=${6:-3000}
 here=$(cd "$(dirname "$0")" && pwd)
 executor=$(cd "${ZENO_EXECUTOR:?set it to a checkout of zeno-executor}" && pwd)
 artifacts=$(cd "${ZENO_DOCS:?set it to a checkout of zeno-docs}" && pwd)/wasm-vm
@@ -25,17 +27,20 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cd "$here"
-cargo build --quiet --release --locked --workspace --examples
+cargo build --quiet --release --locked --workspace --bins --examples
 examples=$here/target/release/examples
 
-python3 - "$executor/plugins/wasm" "$executor/internal/batch" "$here/go" > "$work/overlay.json" <<'PY'
+python3 - "$executor" "$here/go" > "$work/overlay.json" <<'PY'
 import json, sys
-plugin, batch, go = sys.argv[1:]
+executor, go = sys.argv[1:]
+plugin, batch = f"{executor}/plugins/wasm", f"{executor}/internal/batch"
 print(json.dumps({"Replace": {
     f"{plugin}/zz_outcomes_test.go": f"{go}/outcomes_test.go",
     f"{plugin}/zz_cases_test.go": f"{go}/cases_test.go",
     f"{plugin}/internal/engine/zz_runs_test.go": f"{go}/runs_test.go",
     **{f"{batch}/zz_{name}_test.go": f"{go}/{name}_test.go" for name in ("batches", "encodings", "trees")},
+    f"{executor}/worker/zz_simulator_test.go": f"{go}/simulator_test.go",
+    f"{executor}/internal/gateway/zz_simulator_test.go": f"{go}/simulator_gateway_test.go",
 }}))
 PY
 
@@ -63,6 +68,12 @@ wait $!
 "$examples/encodings" 0 200000 > "$work/pipe" &
 ENCODINGS_FILE=$work/pipe go_test TestEncodings ./internal/batch
 wait $!
+
+export SIMULATOR=$here/target/release/zeno-wasm-worker
+"$examples/cases" 0 "$simulated" > "$work/pipe" &
+CASES_FILE=$work/pipe go_test 'TestSimulators.*' ./worker
+wait $!
+go_test 'TestRustSimulator.*' ./internal/gateway
 
 export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases
 go_test TestRuns ./plugins/wasm/internal/engine
