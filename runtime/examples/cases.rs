@@ -10,7 +10,8 @@
 //!
 //! With `batches` a line is a run of inputs and the batches a driver makes of
 //! them, for `go/batches_test.go`. Each batch also ran again from its bundle
-//! alone. `admitted` writes the same with nothing in it that L1 refuses: only
+//! alone. In half of the runs the driver also has to end batches where another
+//! executor ended them. `admitted` writes the same with nothing in it that L1 refuses: only
 //! inputs change the state, from the empty one on. No such input may halt.
 //!
 //! A world is a state with a few contracts and what happens to them. Inputs aim
@@ -27,11 +28,12 @@ use std::{
     fmt::Write as _,
     io::{BufWriter, Write, stdout},
     rc::Rc,
+    slice,
 };
 
 use corpus::Random;
 use zeno_wasm_runtime::{
-    Address, Admitted, AssetId, Bounds, Context, Driver, Effects, Halt, Hash, Held, Limits,
+    Address, Admitted, AssetId, Batch, Bounds, Context, Driver, Effects, Halt, Hash, Held, Limits,
     Observed, Record, Runtime, RuntimeConfig, Status, Store, U256, chunks_hash, path, receipt,
     relayed, replay, sha3, sidecar, state_root,
 };
@@ -160,6 +162,25 @@ struct Run {
     store: Store,
     /// A halt ended the world.
     over: bool,
+}
+
+/// The inputs of a run. L1 has no further one for a moment whenever as many are
+/// left as `stops` says, the last of them first.
+struct Source<'a> {
+    inputs: slice::Iter<'a, Admitted>,
+    stops: Vec<usize>,
+}
+
+impl Iterator for Source<'_> {
+    type Item = Admitted;
+
+    fn next(&mut self) -> Option<Admitted> {
+        if self.stops.last() == Some(&self.inputs.len()) {
+            self.stops.pop();
+            return None;
+        }
+        self.inputs.next().cloned()
+    }
 }
 
 const DOMAIN: u32 = 7;
@@ -1185,19 +1206,91 @@ impl Generator {
                 .sum::<u64>();
             limits.check_bytes = bytes.saturating_sub(self.random.below(2) as u64);
         }
+        // Where another executor ends its batches, when this one has to follow it.
+        let mut ends = Vec::new();
+        let mut stops = Vec::new();
+        // A halt would leave a world without its contracts.
+        let follows = self.contracts.len() > 1 && self.random.chance(50);
+        if follows {
+            let mut other = Driver::new(runtime, store.clone(), DOMAIN, EXECUTOR, 0);
+            let mut source = inputs.iter().cloned();
+            other.limits.inputs = 1 + self.random.below(64);
+            while let Ok(Some(batch)) = other.next_batch(&mut source) {
+                ends.push(batch.commitment.last_input);
+                other.limits.inputs = 1 + self.random.below(64);
+            }
+            runtime = other.into_state().0;
+            stops = (0..self.random.below(4))
+                .map(|_| self.random.below(inputs.len() + 1))
+                .collect();
+            stops.sort_unstable();
+        }
         let mut driver = Driver::new(runtime, store, DOMAIN, EXECUTOR, first_batch);
         driver.limits = limits;
-        let (mut batches, mut halted) = (Vec::new(), false);
-        let mut source = inputs.iter().cloned();
+        let mut source = Source {
+            inputs: inputs.iter(),
+            stops: stops.clone(),
+        };
+        let (mut batches, mut steps) = (Vec::<Batch>::new(), Vec::new());
+        let (mut halted, mut past, mut closed) = (false, false, 0);
+        // The end of the batch that is open.
+        let mut open = None;
         loop {
-            match driver.next_batch(&mut source) {
-                Ok(Some(batch)) => batches.push(batch),
-                Ok(None) => break,
-                Err(halt) => {
-                    *self.counts.entry(("run", halt.0.to_owned())).or_default() += 1;
-                    halted = true;
-                    break;
+            let to = open.or_else(|| {
+                let rest = &inputs[closed..];
+                let carried = inputs.len() - source.inputs.len() > closed;
+                (follows && !rest.is_empty() && self.random.chance(70))
+                    .then(|| self.end(rest, &ends, carried))
+            });
+            let result = match to {
+                Some(to) => driver.next_batch_to(to, &mut source),
+                None => driver.next_batch(&mut source),
+            };
+            let closes = matches!(result, Ok(Some(_)));
+            let to_json = to.map_or("null".to_owned(), |to| to.to_string());
+            steps.push(format!("{{\"to\":{to_json},\"closes\":{closes}}}"));
+            let taken = inputs.len() - source.inputs.len();
+            let dry = taken == inputs.len() && source.stops.is_empty();
+            open = None;
+            let outcome = match result {
+                Ok(Some(batch)) => {
+                    let last = batch.commitment.last_input;
+                    closed += (inputs[closed..].iter())
+                        .take_while(|input| input.context.input_index <= last)
+                        .count();
+                    batches.push(batch);
+                    "closes".to_owned()
                 }
+                Ok(None) if taken == closed => {
+                    if dry {
+                        break;
+                    }
+                    "has no input yet".to_owned()
+                }
+                Ok(None) => {
+                    let halt = driver.next_batch(&mut inputs.iter().cloned());
+                    halt.expect_err("the open batch comes first");
+                    // The end may turn out to be the last input there is.
+                    let last = inputs[taken - 1].context.input_index;
+                    match self.random.below(4) {
+                        0 if dry => break,
+                        0 => open = Some(last),
+                        _ if dry => open = Some(last),
+                        _ => open = to,
+                    }
+                    "stays open".to_owned()
+                }
+                Err(halt) => {
+                    halted = true;
+                    past = halt.0.ends_with("the end of the batch");
+                    halt.0.to_owned()
+                }
+            };
+            let kind = if to.is_some() { "run to an end" } else { "run" };
+            *self.counts.entry((kind, outcome)).or_default() += 1;
+            if halted {
+                assert!(!self.admitted, "{:?}", self.counts.keys());
+                break;
             }
         }
         let (mut runtime, store) = driver.into_state();
@@ -1279,10 +1372,12 @@ impl Generator {
         writeln!(
             out,
             "{{\"first\":{first},\"set\":{},\"check\":{},\"batch\":{first_batch},\"inputs\":[{}],\
-             \"batches\":[{}],\"halt\":{halted},\"mutants\":[{}]}}",
+             \"stops\":{stops:?},\"steps\":[{}],\"batches\":[{}],\"halt\":{halted},\"past\":{past},\
+             \"mutants\":[{}]}}",
             leaves_json(&set),
             limits.check_bytes,
             lines.join(","),
+            steps.join(","),
             batches.join(","),
             mutants.join(","),
         )
@@ -1291,6 +1386,26 @@ impl Generator {
         // The state holds a part of a batch that never closed.
         run.over |= halted;
         (run.runtime, run.store) = (runtime, store);
+    }
+
+    /// Where the batch that starts with the first of these inputs has to end. The
+    /// driver may already have run that one.
+    fn end(&mut self, rest: &[Admitted], ends: &[u64], carried: bool) -> u64 {
+        let index = |at: usize| rest[at.min(rest.len() - 1)].context.input_index;
+        let other = ends.iter().find(|end| **end >= index(0));
+        match self.random.below(100) {
+            // What L1 never accepts: no input has the index, or it is too far.
+            0 if !self.admitted => index(self.random.below(64)) + 1,
+            1 if !self.admitted => index(0) - 1,
+            5..=15 if !self.admitted && carried => index(0) - 1,
+            2..=4 if !self.admitted => index(64),
+            // Just before the last input, which may be one that halts.
+            16..=20 if !self.admitted => index(rest.len() - 1) - 1,
+            // As many inputs as fit, whatever they move together.
+            5..=49 if !self.admitted => index(self.random.below(64)),
+            50..=54 if !self.admitted => index(63),
+            _ => *other.unwrap_or(&index(0)),
+        }
     }
 
     /// As many messages for L1 as one input may send, so that a few inputs have
@@ -1634,7 +1749,7 @@ fn main() {
     }
     out.flush().expect("write the cases");
     let total: u64 = (generator.counts.iter())
-        .filter(|((name, _), _)| !["run", "batch", "mutant"].contains(name))
+        .filter(|((name, _), _)| !["run", "run to an end", "batch", "mutant"].contains(name))
         .map(|(_, count)| count)
         .sum();
     eprintln!("{total} inputs in {worlds} worlds");
