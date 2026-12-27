@@ -3,7 +3,7 @@
 The process that runs contracts, on the Rust [runtime](../runtime/README.md). It takes the place of the Go code of [zeno-executor](https://github.com/Zeno-L2/zeno-executor) 0.1.1 in two roles, and the first frame on its channel, descriptor 3, says which:
 
 - **A simulator for the gateway.** For `zeno_simulate` the gateway starts a process and asks it what an input would do. That is `worker-wasm`, in Go. This program speaks the same protocol, `internal/simipc`, so the released gateway can start it instead without a change.
-- **The STF worker of a domain.** It applies batches for a domain worker and keeps the state. zeno-docs decided this boundary in [R13](https://github.com/Zeno-L2/zeno-docs/blob/main/research/proving/R13-stf-worker-boundary.md) and states it in [EXECUTOR.md § 3](https://github.com/Zeno-L2/zeno-docs/blob/main/phase-2/EXECUTOR.md). The executor of 0.1.1 has no such boundary yet, so only the tests here drive this role.
+- **The STF worker of a domain.** It applies batches for a domain worker and keeps the state. zeno-docs decided this boundary in [R13](https://github.com/Zeno-L2/zeno-docs/blob/main/research/proving/R13-stf-worker-boundary.md) and states it in [EXECUTOR.md § 3](https://github.com/Zeno-L2/zeno-docs/blob/main/phase-2/EXECUTOR.md). The executor of 0.1.1 has no such boundary yet. [A branch of it](https://github.com/edgepillar/zeno-executor/blob/stf-worker/docs/stf-worker.md) has, as a prototype.
 
 | File | Holds |
 |---|---|
@@ -21,22 +21,24 @@ The domain worker sends the inputs one by one and learns at once what each did. 
 - **Roots stay pending** until the domain worker accepts one. That one is durable when the worker answers, and every root not built on it is gone.
 - **After a crash** the worker is at the last accepted root. Its log holds as far as its sums do, and what is missing the domain worker catches up from L1.
 
-Three things R13 leaves open came up:
+Four things R13 leaves open came up here, and more [on the executor's side](https://github.com/edgepillar/zeno-executor/blob/stf-worker/docs/stf-worker.md#where-the-documents-leave-something-open):
 
 - `Hello` cannot be the first frame. The worker has to know its domain, its network and where its state is, so the domain worker speaks first, with a frame called `Open` here.
 - `Accept` needs an answer, or the domain worker does not know when the root is durable.
 - A root does not name a batch. A batch that takes back what an earlier one wrote leads to a root that was there before, even to the durable one. So the pending roots are a graph and not a chain. Otherwise accepting a root in between would drop a state that later batches stand on.
+- A large state takes a while to load, and whoever watches over the worker ends one that is silent for too long. So it sends an empty `Progress` frame before `Hello` and `Accepted`, after every 8 MiB.
 
 Not here: `PublicOutputs` and the witness file for a guest, the submitter's share of layer-two fees, which the WASM runtime does not have, and a state that is larger than memory.
 
 ## What is compared
 
 - **Batches.** `go/sessions_test.go` is a small domain worker. It takes the [sequences of admitted inputs](../runtime/README.md#what-is-compared), gives each input a momentum of its own with the caps in its state, and lets the Go driver make the batches. The worker has to give the same commitment, bundle and receipts, put together from its frames. On the way batches are given up, cut in two, sent too many inputs, accepted late, and begun on roots that are gone. The process is killed and has to come back at the last accepted root. Values and proofs under any held root have to hold for `common/trie`. When L1 is read wrongly, in any of six ways, the worker has to refuse it.
+- **Under an executor.** The [prototype](https://github.com/edgepillar/zeno-executor/blob/stf-worker/docs/stf-worker.md#tests) runs release 0.1.1 with this worker as the child of its domain workers. It follows random chains with contracts, another member's batches, restarts, killed workers and reorgs, and has to end with exactly the batches the Go STF makes. In [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52185894877) it did so on 3 200 chains with 402 330 inputs, 10 321 reorgs and 2 837 killed workers. The executor's own tests of its loop run on it as well, and so does [its test on a live devnet](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52175422996/job/161340179079), with two executors and two gateways.
 - **Behind the released gateway.** `go/simulator_gateway_test.go` runs two tests of the gateway itself with this program: it starts the process, answers it from an indexed domain, and each preview has to equal the batch of the same input.
 - **Against the Go simulator.** `go/simulator_test.go` gives every call and deposit of the sequences to both simulators and compares the questions and the results. In some simulations one question gets no answer, and in some a wrong one: a frame cut short, a field out of its range, the answer to another question. Both have to end alike, with the same exit status. The same goes for 101 first frames, good and bad.
 - **The log** is cut at every length and changed in every byte (`tests/log.rs`), and the graph of roots is compared with a list of whole states (`tests/roots.rs`).
 
-`./check.sh` at the root of the repository runs the first three. [This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52083180011) on GitHub, at `7963748`, found no difference:
+`./check.sh` at the root of the repository runs the comparisons with the driver, the gateway and the Go simulator, and [another workflow](../.github/workflows/executor.yml) runs the executor. For the first three, [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52083180011) on GitHub, at `7963748`, found no difference:
 
 | Comparison | Size |
 |---|---|
