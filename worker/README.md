@@ -36,7 +36,12 @@ Not here: `PublicOutputs` and the witness file for a guest, the submitter's shar
 - **Against the Go simulator.** `go/simulator_test.go` gives every call and deposit of the sequences to both simulators and compares the questions and the results. In some simulations one question gets no answer, and in some a wrong one: a frame cut short, a field out of its range, the answer to another question. Both have to end alike, with the same exit status. The same goes for 101 first frames, good and bad.
 - **The log** is cut at every length and changed in every byte (`tests/log.rs`), and the graph of roots is compared with a list of whole states (`tests/roots.rs`).
 
-`./check.sh` at the root of the repository runs the first three.
+`./check.sh` at the root of the repository runs the first three. [This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52083180011) on GitHub, at `7963748`, found no difference:
+
+| Comparison | Size |
+|---|---|
+| Batches through the worker | 53 445 batches of 628 168 inputs, 15 418 L1 reads and 4 070 wrong ones, 34 954 accepted roots, 5 478 restarts, 147 997 proofs |
+| Simulations | 242 241 with 429 592 questions, 7 270 of them without an answer and 4 537 with a wrong one |
 
 ## Differences to the Go simulator
 
