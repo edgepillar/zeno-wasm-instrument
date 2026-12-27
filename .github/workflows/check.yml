@@ -103,6 +103,15 @@ jobs:
           ref: dfd12b806e6a222ff18d7624bb57ca302b149947
           path: zeno-docs
           persist-credentials: false
+      # Its vectors are not in zeno-docs yet.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: edgepillar/zeno-executor
+          ref: 81e57bfc72a2dc26371b70b4d7685f42a71d2f54
+          path: zeno-executor
+          persist-credentials: false
+      - run: cp plugins/wasm/testdata/execution-conformance-v1.json "$ZENO_DOCS/wasm-vm/"
+        working-directory: zeno-executor
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: rustup target add wasm32v1-none riscv64imac-unknown-none-elf i686-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends gcc-multilib
