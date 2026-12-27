@@ -1,8 +1,8 @@
 package batch
 
 // Gives the runs of `runtime/examples/cases.rs batches` to the driver over the
-// WASM plugin and compares each batch it closes: the commitment, the receipts and
-// the bundle, or a halt. It also compares which altered bundles the two decoders
+// WASM plugin and compares each batch it closes, at an end of its own or at the one
+// of another executor: the commitment, the receipts and the bundle, or a halt. It also compares which altered bundles the two decoders
 // accept. `check.sh` lays this file over internal/batch.
 
 import (
@@ -50,12 +50,18 @@ type batchRun struct {
 		Config              [11]uint64
 		Source, Payload     runBytes
 	}
+	// How many inputs are left whenever L1 has no further one for a moment.
+	Stops []int
+	Steps []struct {
+		To     *uint64
+		Closes bool
+	}
 	Batches []struct {
 		Commitment, Receipts, Bundle runBytes
 		Relayed                      [][2]runBytes
 	}
-	Halt    bool
-	Mutants []struct {
+	Halt, Past bool
+	Mutants    []struct {
 		Bytes         runBytes
 		Wide, Bounded bool
 	}
@@ -88,14 +94,21 @@ func (s runReceipts) Put(hash, _ types.Hash, sidecar []byte) error {
 	return nil
 }
 
-type runInputs []ledger.Input
+type runInputs struct {
+	inputs []ledger.Input
+	stops  []int
+}
 
 func (s *runInputs) Next() (ledger.Input, bool, error) {
-	if len(*s) == 0 {
+	if n := len(s.stops); n > 0 && s.stops[n-1] == len(s.inputs) {
+		s.stops = s.stops[:n-1]
 		return ledger.Input{}, false, nil
 	}
-	in := (*s)[0]
-	*s = (*s)[1:]
+	if len(s.inputs) == 0 {
+		return ledger.Input{}, false, nil
+	}
+	in := s.inputs[0]
+	s.inputs = s.inputs[1:]
 	return in, true, nil
 }
 
@@ -113,7 +126,7 @@ func TestBatches(t *testing.T) {
 
 	lines := json.NewDecoder(bufio.NewReaderSize(file, 1<<20))
 	var store *state.Store
-	runs, inputs, batches, halts, mutants, different := 0, 0, 0, 0, 0, 0
+	runs, inputs, batches, ends, halts, mutants, different := 0, 0, 0, 0, 0, 0, 0
 	for ; ; runs++ {
 		var run batchRun
 		if err := lines.Decode(&run); errors.Is(err, io.EOF) {
@@ -143,7 +156,7 @@ func TestBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		source := make(runInputs, 0, len(run.Inputs))
+		source := runInputs{stops: run.Stops}
 		var caps runCaps
 		var chain types.Hash
 		for i, in := range run.Inputs {
@@ -167,7 +180,7 @@ func TestBatches(t *testing.T) {
 			if chain != types.Hash(in.Chain) {
 				fail("input %d: chain\n  Go   %x\n  Rust %x", i, chain, in.Chain)
 			}
-			source = append(source, ledger.Input{
+			source.inputs = append(source.inputs, ledger.Input{
 				Ctx: domain.InputContext{
 					GlobalInputIndex: in.Index, MomentumHeight: in.Height, MomentumTime: in.Time,
 					MomentumHash: types.Hash(in.Hash), L1Sender: types.Address(in.Sender),
@@ -177,7 +190,7 @@ func TestBatches(t *testing.T) {
 				Fee:     codec.U256(in.Fee),
 			})
 		}
-		inputs += len(source)
+		inputs += len(source.inputs)
 
 		receipts := runReceipts{}
 		driver, err := New(Config{
@@ -188,29 +201,39 @@ func TestBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 		driver.maxCheckBytes = run.Check
-		for i := 0; ; i++ {
-			batch, ok, err := driver.NextBatch()
+		i := 0
+		for at, step := range run.Steps {
+			var batch Batch
+			var ok bool
+			var err error
+			if step.To == nil {
+				batch, ok, err = driver.NextBatch()
+			} else {
+				batch, ok, err = driver.NextBatchTo(*step.To)
+			}
+			var commitment []byte
+			if ok {
+				// A batch of more than 16 assets has no encoding.
+				commitment, err = batch.Commitment.Encode()
+			}
+			if stop := run.Halt && at == len(run.Steps)-1; (err != nil) != stop || errors.Is(err, ErrMisaligned) != (stop && run.Past) {
+				fail("step %d of %d: Go: %v; Rust halts: %v, for the end of the batch: %v", at, len(run.Steps), err, stop, run.Past)
+				break
+			}
 			if err != nil {
 				halts++
-				if !run.Halt || i != len(run.Batches) {
-					fail("Go halts after %d batches: %v; Rust closes %d and halts: %v", i, err, len(run.Batches), run.Halt)
-				}
+				break
+			}
+			if ok != step.Closes {
+				fail("step %d of %d: Go closes a batch: %v, Rust: %v", at, len(run.Steps), ok, step.Closes)
 				break
 			}
 			if !ok {
-				if run.Halt || i != len(run.Batches) {
-					fail("Go closes %d batches; Rust closes %d and halts: %v", i, len(run.Batches), run.Halt)
-				}
-				break
+				continue
 			}
 			batches++
-			if i >= len(run.Batches) {
-				fail("Go closes batch %d, Rust does not", i)
-				break
-			}
-			commitment, err := batch.Commitment.Encode()
-			if err != nil {
-				t.Fatal(err)
+			if step.To != nil {
+				ends++
 			}
 			want := run.Batches[i]
 			switch {
@@ -234,6 +257,10 @@ func TestBatches(t *testing.T) {
 			}) {
 				fail("batch %d: the messages for L1 or their proofs differ", i)
 			}
+			i++
+		}
+		if !t.Failed() && i != len(run.Batches) {
+			fail("Go closes %d batches, Rust %d", i, len(run.Batches))
 		}
 
 		for i, m := range run.Mutants {
@@ -246,9 +273,9 @@ func TestBatches(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d inputs in %d batches, %d halts, %d altered bundles, %d different", inputs, batches, halts, mutants, different)
-	if inputs == 0 {
-		t.Fatal("no input")
+	t.Logf("%d inputs in %d batches, %d of them to a given end, %d halts, %d altered bundles, %d different", inputs, batches, ends, halts, mutants, different)
+	if batches == 0 {
+		t.Fatal("no batch")
 	}
 }
 

@@ -3,6 +3,8 @@
 //! A decoder here says only that bytes are malformed. Every place that reads
 //! them has one outcome for that, whatever is wrong with them.
 
+use alloc::vec::Vec;
+
 use crate::{
     commit::sha3,
     u256::{U256, ZERO},
@@ -130,36 +132,38 @@ pub(crate) fn ensure(holds: bool) -> Result<()> {
     if holds { Ok(()) } else { Err(Malformed) }
 }
 
-pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
+/// Takes the fields of an encoding one after the other.
+pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+    pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(len).ok_or(Malformed)?;
         self.0 = rest;
         Ok(taken)
     }
 
-    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.take(N)?.try_into().expect("take gives N bytes"))
     }
 
-    pub(crate) fn u8(&mut self) -> Result<u8> {
+    pub fn u8(&mut self) -> Result<u8> {
         self.array().map(u8::from_be_bytes)
     }
 
-    pub(crate) fn u16(&mut self) -> Result<u16> {
+    pub fn u16(&mut self) -> Result<u16> {
         self.array().map(u16::from_be_bytes)
     }
 
-    pub(crate) fn u32(&mut self) -> Result<u32> {
+    pub fn u32(&mut self) -> Result<u32> {
         self.array().map(u32::from_be_bytes)
     }
 
-    pub(crate) fn u64(&mut self) -> Result<u64> {
+    pub fn u64(&mut self) -> Result<u64> {
         self.array().map(u64::from_be_bytes)
     }
 
-    pub(crate) fn bytes(&mut self, max: u32) -> Result<&'a [u8]> {
+    /// Bytes behind their length, which is at most `max`.
+    pub fn bytes(&mut self, max: u32) -> Result<&'a [u8]> {
         let len = self.u32()?;
         ensure(len <= max)?;
         self.take(len as usize)
@@ -195,7 +199,8 @@ impl<'a> Reader<'a> {
         (0..count).map(|index| element(self, index)).collect()
     }
 
-    pub(crate) fn end(&self) -> Result<()> {
+    /// Nothing may be left.
+    pub fn end(&self) -> Result<()> {
         ensure(self.0.is_empty())
     }
 }

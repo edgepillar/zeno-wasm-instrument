@@ -1,6 +1,8 @@
 //! Calls to `WASM_DEPLOYER`. Follows `deployer.go` and `deploy.go`. None of them
 //! uses gas, and each sends its whole deposit back.
 
+use alloc::{vec, vec::Vec};
+
 use crate::{
     Context, Effects, Halt, Runtime, Status, caller,
     codec::{Address, Call, DeployerCall, Hash, owner_of},

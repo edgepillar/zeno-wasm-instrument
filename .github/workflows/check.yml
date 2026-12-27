@@ -20,6 +20,9 @@ on:
       batches:
         description: How many sequences of inputs in batches
         default: "1000"
+      simulated:
+        description: How many sequences of inputs for the simulators
+        default: "3000"
 
 permissions:
   contents: read
@@ -67,13 +70,9 @@ jobs:
       - run: go test ./plugins/wasm/...
         working-directory: zeno/zeno-executor
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: rustup target add wasm32v1-none
-      # The library must build where there is no standard library.
-      - run: cargo build --locked --lib --target wasm32v1-none
-        working-directory: crate
       - run: cargo test --release --locked --workspace
         working-directory: crate
-      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS" "$BATCHES"
+      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS" "$BATCHES" "$SIMULATED"
         working-directory: crate
         env:
           MUTANTS: ${{ inputs.mutants || '300000' }}
@@ -81,3 +80,43 @@ jobs:
           UNKNOWN: ${{ inputs.unknown || '100000' }}
           WORLDS: ${{ inputs.worlds || '10000' }}
           BATCHES: ${{ inputs.batches || '1000' }}
+          SIMULATED: ${{ inputs.simulated || '3000' }}
+
+  # Both libraries without a standard library, and the same bytes from a machine
+  # whose pointers have 32 bits.
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ZENO_DOCS: ${{ github.workspace }}/zeno-docs
+    defaults:
+      run:
+        working-directory: crate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: crate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Zeno-L2/zeno-docs
+          ref: dfd12b806e6a222ff18d7624bb57ca302b149947
+          path: zeno-docs
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup target add wasm32v1-none riscv64imac-unknown-none-elf i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends gcc-multilib
+      - run: cargo build --locked -p zeno-wasm-instrument -p zeno-wasm-runtime --target wasm32v1-none
+      - run: cargo build --locked -p zeno-wasm-instrument -p zeno-wasm-runtime --target riscv64imac-unknown-none-elf
+      - run: cargo test --release --locked --workspace --target i686-unknown-linux-gnu
+      - run: |
+          cargo build --quiet --release --locked --workspace --examples
+          cargo build --quiet --release --locked --workspace --examples --target i686-unknown-linux-gnu
+          for writes in 'cases 0 3000' 'cases batches 0 1500' 'cases admitted 0 1500' 'trees 0 5000' 'encodings 0 50000'; do
+            read -r name arguments <<< "$writes"
+            wide=$(target/release/examples/$name $arguments | sha256sum)
+            narrow=$(target/i686-unknown-linux-gnu/release/examples/$name $arguments | sha256sum)
+            echo "$writes: $wide"
+            test "$wide" = "$narrow"
+          done
+        shell: bash

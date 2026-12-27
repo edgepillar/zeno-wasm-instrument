@@ -4,7 +4,7 @@
 
 The module validator and the instrumenter of [zeno-executor](https://github.com/Zeno-L2/zeno-executor) in Rust, with the checks that compare them with the Go code byte for byte.
 
-[`runtime/`](runtime/README.md) is the next layer on top of it: what the executor does with a whole input, from its encoding to its receipt, and with a batch of them, whether it has the whole state or only the proofs in a bundle.
+[`runtime/`](runtime/README.md) is the next layer on top of it: what the executor does with a whole input, from its encoding to its receipt, and with a batch of them, whether it has the whole state or only the proofs in a bundle. [`worker/`](worker/README.md) puts that runtime behind the released gateway, as its simulator.
 
 A deployed contract's `CodeHash` is the SHA3-256 of its instrumented module. A Rust state transition function, in a worker or in a zkVM guest, therefore has to produce the same instrumented bytes as the Go executor. [R14 § 7](https://github.com/Zeno-L2/zeno-docs/blob/main/research/proving/R14-wasmi-runtime-configuration.md) in zeno-docs lists what fixes those bytes. This is the port it asks for, for release 0.1.1 and `metering_version = 1`.
 
@@ -61,10 +61,10 @@ cargo test --release --workspace   # the vectors, the gas table and the frame si
 ## Limits
 
 - The checks say that both sides agree on these modules. They do not prove it for every module.
-- Nothing here has run in SP1. The library builds for a target without a standard library. The cost of the pipeline in a guest is not measured.
+- Nothing here has run in SP1. Both libraries build for targets without a standard library, and give the same bytes on 32 and 64 bits. The cost of the pipeline in a guest is not measured.
 - wasmi is pinned at 2.0.6 for the checks: crates.io lists 2.0.0, 2.0.1 and 2.0.2 as yanked. Another version, or another engine, needs the checks again.
 - `metering_version = 2` needs its own gas table.
 
 ## Licence
 
-Both libraries are ports of code in zeno-executor, which has no licence file yet. Whatever licence that repository gets applies to the ports as well. The generator, the checks and everything else here may be used under the MIT licence.
+Both libraries and the simulator are ports of code in zeno-executor, which has no licence file yet. Whatever licence that repository gets applies to the ports as well. The generator, the checks and everything else here may be used under the MIT licence.

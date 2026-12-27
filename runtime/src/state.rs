@@ -1,6 +1,6 @@
 //! The state an input sees, and what it saw. Follows `internal/state`.
 
-use std::{collections::BTreeMap, rc::Rc};
+use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 
 use crate::{
     Halt,

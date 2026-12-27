@@ -4,7 +4,7 @@
 //! `Driver` runs a node that has the whole state. `replay` runs a batch from its
 //! bundle, without any state: the proofs in it show what each input saw.
 
-use std::{collections::BTreeMap, rc::Rc};
+use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 
 use crate::{
     Context, Effects, Halt, Runtime,
@@ -19,6 +19,8 @@ use crate::{
     u256::{self, U256, ZERO},
 };
 
+/// Settlement's own limits.
+const MAX_INPUTS_PER_BATCH: usize = 64;
 const MAX_ASSETS_PER_BATCH: usize = 16;
 /// The versions of the protocol, of the outbox and of the data availability mode.
 const VERSIONS: [u8; 6] = [0, 2, 0, 1, 0, 1];
@@ -169,11 +171,10 @@ pub struct Batch {
     pub bundle: Vec<u8>,
 }
 
-/// When a batch is full. The first input of a batch has a place in it whatever
-/// the last two say.
+/// When `Driver::next_batch` calls a batch full. The first input of a batch has a
+/// place in it whatever the last two say.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Settlement's own limit is 64.
     pub inputs: usize,
     /// The bytes a check of the batch hashes.
     pub check_bytes: u64,
@@ -184,9 +185,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            inputs: 64,
+            inputs: MAX_INPUTS_PER_BATCH,
             check_bytes: 256 << 20,
-            relayed: 64 * 33,
+            relayed: MAX_INPUTS_PER_BATCH * 33,
         }
     }
 }
@@ -363,6 +364,11 @@ impl Open {
         }
     }
 
+    /// The index of the last input.
+    fn last(&self) -> Option<u64> {
+        self.inputs.last().map(|last| last.record.input_index)
+    }
+
     fn push(&mut self, mut executed: Executed, after: Hash) -> Result<(), Halt> {
         let before = *self.roots.last().expect("the first root is there");
         let index = executed.record.input_index;
@@ -396,6 +402,9 @@ impl Open {
                     withdrawn,
                 });
             }
+        }
+        if flows.len() > MAX_ASSETS_PER_BATCH {
+            return Err(Halt("a batch moves more than 16 assets"));
         }
 
         let receipts: Vec<Vec<u8>> = (self.inputs.iter())
@@ -445,6 +454,8 @@ pub struct Driver {
     /// The input that did not fit the last batch. It ran on the state that batch
     /// left, so it opens the next one as it is.
     carried: Option<Executed>,
+    /// A batch that waits for the input `next_batch_to` has to end it at.
+    open: Option<Open>,
 }
 
 impl Driver {
@@ -463,11 +474,13 @@ impl Driver {
             executor,
             next_batch: first_batch,
             carried: None,
+            open: None,
         }
     }
 
-    /// The state after the inputs of every closed batch, with the runtime. An
-    /// input that waits for the next batch left no trace in it.
+    /// The state after the inputs of every closed batch, and of the one that is
+    /// open, with the runtime. An input that did not fit the last batch left no
+    /// trace in it.
     pub fn into_state(self) -> (Runtime, Store) {
         (self.runtime, Rc::unwrap_or_clone(self.store))
     }
@@ -478,16 +491,14 @@ impl Driver {
         &mut self,
         inputs: &mut dyn Iterator<Item = Admitted>,
     ) -> Result<Option<Batch>, Halt> {
+        if self.open.is_some() {
+            return Err(Halt("an open batch has to end where L1 says"));
+        }
         let mut open = Open::new(self.store.tree().root());
         let mut totals = Totals::default();
         let (mut check_bytes, mut relayed) = (0, 0);
         while open.inputs.len() < self.limits.inputs {
-            let executed = if let Some(carried) = self.carried.take() {
-                carried
-            } else if let Some(admitted) = inputs.next() {
-                let state: Rc<dyn State> = self.store.clone();
-                execute(&mut self.runtime, &state, self.store.tree(), &admitted)?
-            } else {
+            let Some(executed) = self.next_input(inputs, u64::MAX)? else {
                 break;
             };
 
@@ -507,15 +518,71 @@ impl Driver {
                 break;
             }
             totals = sum;
-            let after = Rc::make_mut(&mut self.store).apply(&executed.effects.writes)?;
-            open.push(executed, after)?;
+            self.add(&mut open, executed)?;
         }
         if open.inputs.is_empty() {
             return Ok(None);
         }
+        self.close(open).map(Some)
+    }
+
+    /// Makes the batch that ends at the input with the index `last`, where L1
+    /// already accepted a batch of another executor. `limits` and the withdrawal
+    /// caps do not end it earlier: L1 checks neither when it accepts one.
+    ///
+    /// `None` when the inputs do not reach that far yet. The next call goes on from
+    /// there. It is a halt when they pass `last`, or when 64 do not reach it.
+    pub fn next_batch_to(
+        &mut self,
+        last: u64,
+        inputs: &mut dyn Iterator<Item = Admitted>,
+    ) -> Result<Option<Batch>, Halt> {
+        let open = self.open.take();
+        let mut open = open.unwrap_or_else(|| Open::new(self.store.tree().root()));
+        while open.last() != Some(last) {
+            if open.inputs.len() == MAX_INPUTS_PER_BATCH {
+                return Err(Halt("64 inputs do not reach the end of the batch"));
+            }
+            let Some(executed) = self.next_input(inputs, last)? else {
+                self.open = Some(open).filter(|open| !open.inputs.is_empty());
+                return Ok(None);
+            };
+            self.add(&mut open, executed)?;
+        }
+        self.close(open).map(Some)
+    }
+
+    /// The input the last batch left over, or a new one, after it ran.
+    fn next_input(
+        &mut self,
+        inputs: &mut dyn Iterator<Item = Admitted>,
+        last: u64,
+    ) -> Result<Option<Executed>, Halt> {
+        let in_time = |index: u64| {
+            let past = Halt("an input is past the end of the batch");
+            if index > last { Err(past) } else { Ok(()) }
+        };
+        if let Some(carried) = self.carried.take() {
+            in_time(carried.record.input_index)?;
+            return Ok(Some(carried));
+        }
+        let Some(admitted) = inputs.next() else {
+            return Ok(None);
+        };
+        in_time(admitted.context.input_index)?;
+        let state: Rc<dyn State> = self.store.clone();
+        execute(&mut self.runtime, &state, self.store.tree(), &admitted).map(Some)
+    }
+
+    fn add(&mut self, open: &mut Open, executed: Executed) -> Result<(), Halt> {
+        let after = Rc::make_mut(&mut self.store).apply(&executed.effects.writes)?;
+        open.push(executed, after)
+    }
+
+    fn close(&mut self, open: Open) -> Result<Batch, Halt> {
         let batch = open.close(self.domain, self.executor, self.next_batch)?;
         self.next_batch += 1;
-        Ok(Some(batch))
+        Ok(batch)
     }
 }
 

@@ -5,7 +5,7 @@
 //! that has only proofs opens the part of the tree they show, and everything
 //! else is a hash in it. Both write and prove with the same code.
 
-use std::rc::Rc;
+use alloc::{rc::Rc, vec, vec::Vec};
 
 use crate::{
     Halt,

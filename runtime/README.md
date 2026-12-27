@@ -24,7 +24,11 @@ let again = replay(&mut other_runtime, head, &root_before, &admitted, &batch.bun
 assert_eq!(again.commitment, batch.commitment);
 ```
 
-`replay` checks each witness in the bundle against the root, runs the inputs on what the witnesses show, applies the writes to the part of the tree the proofs open, and compares the bundle that comes out with the one it got. It needs two things a bundle does not have: the inputs as L1 admitted them, which `InputRecord::chain` binds to the domain's input chain, and the modules of the contracts they call (`Runtime::add_source`), which are in the bundles of the batches that deployed them.
+`next_batch` ends a batch when it is full. Once L1 has accepted a batch of another executor, `next_batch_to` makes the one that ends at the same input, whatever the limits and the withdrawal caps say.
+
+`replay` checks each witness in the bundle against the root, runs the inputs on what the witnesses show, applies the writes to the part of the tree the proofs open, and compares the bundle that comes out with the one it got. It needs two things a bundle does not have: the inputs as L1 admitted them, which `InputRecord::chain` binds to the domain's input chain, and the modules of the contracts they call (`Runtime::add_source` or `with_sources`), which are in the bundles of the batches that deployed them.
+
+The library is `no_std` and needs an allocator. It builds for `riscv64imac-unknown-none-elf` and `wasm32v1-none`, with wasmi 2.0.6 in it, and it gives the same bytes where a pointer has 32 bits (see [below](#on-32-bits)).
 
 | File | Follows |
 |---|---|
@@ -32,7 +36,7 @@ assert_eq!(again.commitment, batch.commitment);
 | `src/deployer.rs` | `deployer.go`, `deploy.go` |
 | `src/engine.rs` | `internal/engine`: the host functions, the gas they take, the kind of outcome |
 | `src/settle.rs` | `effects.go`, `custody.go`, `quota.go`, `deposit.go` |
-| `src/batch.rs` | `internal/batch`: where a batch ends, its commitment, the proofs of its withdrawals. `replay` has no counterpart in Go |
+| `src/batch.rs` | `driver.go`, `builder.go` and `withdrawals.go` of `internal/batch`: where a batch ends, its commitment, the proofs of its withdrawals. `replay` has no counterpart in Go |
 | `src/tree.rs` | `common/trie` of go-zenon: the `smt-v2` tree, its proofs, and the part of a tree a set of proofs opens |
 | `src/state.rs` | `internal/state`: the store, what an input observed, and a state made of witnesses |
 | `src/bundle.rs` | `bundle.go` of `internal/codec` |
@@ -40,7 +44,7 @@ assert_eq!(again.commitment, batch.commitment);
 | `src/commit.rs` | the root of a whole state, the list roots with their proofs, the receipt of `internal/batch` |
 | `src/gas.rs` | the charges outside a contract's own instructions, from `wasm-gas-table-v1.json` |
 
-Not here: the public outputs of a validity proof, and `NextBatchTo`, which cuts a batch where another executor cut it.
+Not here: the public outputs of a validity proof, and `recut.go`, which cuts batches an executor has already made in other places without running their inputs again.
 
 ## What is compared
 
@@ -54,7 +58,7 @@ Not here: the public outputs of a validity proof, and `NextBatchTo`, which cuts 
 
 [This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/51950878748) on GitHub compared 100 000 sequences with 1 344 916 inputs: 1 230 552 ended in a receipt, 468 317 of these with `SUCCESS`, and 114 364 in a halt. No difference. `./check.sh` at the root of the repository runs the same comparison on 10 000 sequences and prints how many inputs of each kind ended in which status.
 
-**Batches.** `examples/cases.rs batches` gives longer sequences to the driver, and `go/batches_test.go` gives them to the driver of the executor over its own plugin. They compare each commitment, bundle and list of receipts, the messages for L1 with their proofs, the domain's input chain, and where a halt ends the run. The generator fills batches up to each limit: 64 inputs, 16 assets, the withdrawal caps, sums past 2^256, 2 112 messages for L1 and the bytes a check hashes. Every batch runs again from its bundle alone, and an altered bundle never passes. No published vector covers where a batch ends, so this comparison is all that pins it.
+**Batches.** `examples/cases.rs batches` gives longer sequences to the driver, and `go/batches_test.go` gives them to the driver of the executor over its own plugin. They compare each commitment, bundle and list of receipts, the messages for L1 with their proofs, the domain's input chain, and where a halt ends the run. The generator fills batches up to each limit: 64 inputs, 16 assets, the withdrawal caps, sums past 2^256, 2 112 messages for L1 and the bytes a check hashes. In half of the sequences a second executor ends its batches after any number of inputs, and the driver has to follow it in most of its own: also when L1 runs out of inputs in the middle of a batch, when an input past the caps is in it, and when no batch can end where it is told to. Every batch runs again from its bundle alone, and an altered bundle never passes. No published vector covers where a batch ends, so this comparison is all that pins it.
 
 `examples/cases.rs admitted` writes the same with nothing in it that L1 would refuse: the state starts empty and only inputs change it, each of them passes the checks of Settlement, and the bounds of the domain are any that Settlement registers. No such input may halt, because a halt stops the domain. None does, apart from the two bounds at the end of this page.
 
@@ -62,14 +66,14 @@ Not here: the public outputs of a validity proof, and `NextBatchTo`, which cuts 
 
 **Encodings.** `examples/encodings.rs` writes bundles, results, commitments, configurations, inputs and list proofs at the edge of every bound, and `go/encodings_test.go` compares which of them the decoders accept.
 
-[This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52013559685) on GitHub, at `f0cf77b`, found no difference in any of the three:
+[This run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52068232960) on GitHub, at `8eb9e8f`, found no difference in any of the three:
 
 | Comparison | Size |
 |---|---|
-| Batches, with every kind of input and state | 359 326 inputs in 70 661 batches, 3 548 halts, 20 310 altered bundles |
-| Batches of admitted inputs only | 315 958 inputs in 22 729 batches, no halt, 5 646 altered bundles |
+| Batches, with every kind of input and state | 710 365 inputs in 110 746 batches, 24 176 of them to a given end, 8 862 halts, 31 552 altered bundles |
+| Batches of admitted inputs only | 628 168 inputs in 44 196 batches, 15 359 of them to a given end, no halt, 11 081 altered bundles |
 | Trees | 20 000 trees, 69 829 proofs, 104 802 altered claims |
-| Encodings | 200 000, of which 99 457 are accepted |
+| Encodings | 200 000, of which 97 151 are accepted |
 
 **Deliberate faults.** To see what the vectors and the sequences notice, 81 single faults were put into the code that runs one input, one at a time: a limit moved by one, a check left out, a charge forgotten, a key not read. The sequences of 1 500 worlds differ from the Go code for 79 of them. The other two change nothing that can be observed.
 
@@ -90,7 +94,13 @@ The vectors notice 60 of the 79. Seven of the 19 they miss end in a halt, which 
 
 This crate gives the receipt of all 286 vectors there, and with them the vectors notice the nine faults too.
 
-Another 112 faults went into the batches, the tree and the encodings. The tests and the three comparisons notice 108 of them. The other four change nothing that can be observed: `replay` compares the whole bundle in the end, for example, so it refuses a missing witness even when nothing else does.
+Another 130 faults went into the batches, the tree and the encodings. The tests and the three comparisons notice 126 of them. The other four change nothing that can be observed: `replay` compares the whole bundle in the end, for example, so it refuses a missing witness even when nothing else does.
+
+## On 32 bits
+
+The CI builds both libraries for two targets without a standard library, so no clock, file or map with a random order can be in them, in wasmi neither. It then runs the tests and the three generators on 32-bit Linux and compares every byte they write with the 64-bit build: receipts, results, batches, proofs, verdicts.
+
+This found one fault. A contract gives a host function a pointer and a length, both of 32 bits, and their sum can need 33. On 64 bits the end is behind the memory and the call faults. On 32 bits the sum overflowed, and with overflow checks the runtime panicked. Any contract could do that with an argument of `storage_read`. A 64-bit build was never affected, and SP1's present target, `riscv64im-succinct-zkvm-elf`, is one.
 
 ## Two bounds to know about
 

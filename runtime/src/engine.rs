@@ -2,7 +2,8 @@
 //! gas they take from the counter the instrumenter added, and the kind of
 //! outcome a call ends with.
 
-use std::{collections::BTreeSet, fmt};
+use alloc::{collections::BTreeSet, vec::Vec};
+use core::{fmt, ops::Range};
 
 use wasmi::{
     Caller, CompilationMode, Config, Engine, Error, Extern, Func, Linker, Memory, Module, Store,
@@ -130,9 +131,15 @@ fn charge(caller: &mut Caller<'_, Host>, cost: u64) -> Result<(), Error> {
     set.call(caller, gas - cost as i64)
 }
 
-fn copy(caller: &Caller<'_, Host>, at: u32, len: u32) -> Result<Vec<u8>, Error> {
+/// The place in memory that a contract names. Its end does not always fit a 32-bit
+/// `usize`, and then it is past any memory too.
+fn span(at: u32, len: u32) -> Range<usize> {
     let from = at as usize;
-    match memory(caller).data(caller).get(from..from + len as usize) {
+    from..from.saturating_add(len as usize)
+}
+
+fn copy(caller: &Caller<'_, Host>, at: u32, len: u32) -> Result<Vec<u8>, Error> {
+    match memory(caller).data(caller).get(span(at, len)) {
         Some(bytes) => Ok(bytes.to_vec()),
         None => stop(Stop::Fault),
     }
@@ -183,11 +190,8 @@ fn storage_read(
         return Ok(-2);
     }
     // The whole buffer has to lie in memory, not only the part the value fills.
-    let (memory, out) = (memory(&caller), out as usize);
-    match memory
-        .data_mut(&mut caller)
-        .get_mut(out..out + out_len as usize)
-    {
+    let memory = memory(&caller);
+    match memory.data_mut(&mut caller).get_mut(span(out, out_len)) {
         Some(buffer) => buffer[..value.len()].copy_from_slice(&value),
         None => return stop(Stop::Fault),
     }
@@ -274,8 +278,8 @@ pub fn run(
     let end = match result {
         Ok(ret) if ret < 0 => End::Refused(ret),
         Ok(ret) => {
-            let (at, len) = ((ret >> 32) as usize, ret as u32 as usize);
-            match memory.data(&store).get(at..at + len) {
+            let place = span((ret >> 32) as u32, ret as u32);
+            match memory.data(&store).get(place) {
                 Some(blob) => End::Returned(blob.to_vec()),
                 None => End::Trapped,
             }

@@ -7,8 +7,17 @@
 //!
 //! Above that stand the batches (`Driver`) and their check without a state
 //! (`replay`), and below it the state tree with its proofs (`Tree`).
+//!
+//! The library is `no_std` and needs an allocator: no clock, no file and no map
+//! with a random order can get into it.
 
+#![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::float_arithmetic)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod batch;
 mod bundle;
@@ -23,7 +32,7 @@ mod state;
 mod tree;
 mod u256;
 
-use std::collections::BTreeMap;
+use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 
 use codec::Input;
 use settle::{Quota, Settlement};
@@ -33,7 +42,7 @@ use zeno_wasm_instrument::{Shape, derive};
 pub use batch::{Admitted, Batch, Commitment, Driver, Flow, Limits, Relayed, relayed, replay};
 pub use bundle::{Bounds, Record};
 pub use codec::{
-    Address, AssetId, Event, ExecutionResult, Hash, InputRecord, Malformed, Message, Path,
+    Address, AssetId, Event, ExecutionResult, Hash, InputRecord, Malformed, Message, Path, Reader,
     RuntimeConfig, Target, Write, chunks_hash,
 };
 pub use commit::{in_list, list_proofs, receipt, sha3, sidecar, state_root};
@@ -126,6 +135,12 @@ impl Caps for BTreeMap<AssetId, U256> {
     }
 }
 
+/// Where a runtime finds the module of a contract that it did not deploy itself.
+pub trait Sources {
+    /// The module with this SHA3-256, as it was deployed.
+    fn module(&self, hash: &Hash) -> Result<Option<Vec<u8>>, Halt>;
+}
+
 struct Deployed {
     shape: Shape,
     module: wasmi::Module,
@@ -137,8 +152,10 @@ pub struct Runtime {
     engine: wasmi::Engine,
     /// Modules as they were deployed, by their hash.
     sources: BTreeMap<Hash, Vec<u8>>,
+    elsewhere: Option<Rc<dyn Sources>>,
     /// Instrumented modules, by their `CodeHash`.
     deployed: BTreeMap<Hash, Deployed>,
+    compiled_bytes: usize,
 }
 
 impl Runtime {
@@ -147,8 +164,24 @@ impl Runtime {
             chain_id: sha3(&[b"ZENON_WASM_L2:", network.as_bytes()]),
             engine: engine::engine(),
             sources: BTreeMap::new(),
+            elsewhere: None,
             deployed: BTreeMap::new(),
+            compiled_bytes: 0,
         }
+    }
+
+    /// Asks `sources` for every module this runtime neither deployed nor was given.
+    /// It keeps the answers in their compiled form only.
+    pub fn with_sources(mut self, sources: Rc<dyn Sources>) -> Self {
+        self.elsewhere = Some(sources);
+        self
+    }
+
+    /// The length of all modules compiled so far. The engine frees none of them
+    /// before it goes, so whoever runs any contract that is asked for has to start
+    /// with a new runtime from time to time.
+    pub fn compiled_bytes(&self) -> usize {
+        self.compiled_bytes
     }
 
     /// Adds a module that was deployed before this runtime existed.
@@ -256,29 +289,39 @@ impl Runtime {
     /// runtime has not run it yet.
     fn load(&mut self, code_hash: Hash, pre_code_hash: Option<Hash>) -> Result<&Deployed, Halt> {
         if !self.deployed.contains_key(&code_hash) {
-            let source = pre_code_hash
-                .and_then(|hash| self.sources.get(&hash))
-                .cloned()
-                .ok_or(Halt("the code of a deployed contract is missing"))?;
-            if self.derive(source) != Some(code_hash) {
+            let missing = Halt("the code of a deployed contract is missing");
+            let hash = pre_code_hash.ok_or(missing)?;
+            let source = match (self.sources.get(&hash), &self.elsewhere) {
+                (Some(source), _) => source.clone(),
+                (None, Some(sources)) => sources.module(&hash)?.ok_or(missing)?,
+                (None, None) => return Err(missing),
+            };
+            if self.compile(&source) != Some(code_hash) {
                 return Err(Halt("a deployed contract's code derives another CodeHash"));
             }
         }
         Ok(&self.deployed[&code_hash])
     }
 
-    /// Runs the deployment pipeline and keeps what it accepts. Returns the
-    /// `CodeHash`.
+    /// Runs the deployment pipeline on the module of a deployment and keeps what it
+    /// accepts. Returns the `CodeHash`.
     fn derive(&mut self, source: Vec<u8>) -> Option<Hash> {
+        let code_hash = self.compile(&source)?;
+        self.add_source(source);
+        Some(code_hash)
+    }
+
+    fn compile(&mut self, source: &[u8]) -> Option<Hash> {
+        self.compiled_bytes += source.len();
         let compile = |module: &[u8]| wasmi::Module::new(&self.engine, module).ok();
-        let instrumented = derive(&source, |module| compile(module).is_some()).ok()?;
+        let instrumented = derive(source, |module| compile(module).is_some()).ok()?;
+        self.compiled_bytes += 2 * instrumented.len();
         let deployed = Deployed {
             shape: Shape::of(&instrumented).expect("the instrumenter wrote it"),
             module: compile(&instrumented)?,
         };
         let code_hash = sha3(&[&instrumented]);
         self.deployed.insert(code_hash, deployed);
-        self.add_source(source);
         Some(code_hash)
     }
 }
