@@ -96,10 +96,10 @@ jobs:
           path: zeno-docs
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: rustup target add wasm32v1-none riscv32imac-unknown-none-elf i686-unknown-linux-gnu
+      - run: rustup target add wasm32v1-none riscv64imac-unknown-none-elf i686-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends gcc-multilib
       - run: cargo build --locked --workspace --lib --target wasm32v1-none
-      - run: cargo build --locked --workspace --lib --target riscv32imac-unknown-none-elf
+      - run: cargo build --locked --workspace --lib --target riscv64imac-unknown-none-elf
       - run: cargo test --release --locked --workspace --target i686-unknown-linux-gnu
       - run: |
           cargo build --quiet --release --locked --workspace --examples
