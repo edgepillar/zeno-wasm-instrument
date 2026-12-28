@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Changes the two libraries in one place at a time and tells which changes no
+comparison can notice, because what the examples write for the Go side stays the
+same.
+
+    ZENO_DOCS=<checkout> ./mutants.py list
+    ZENO_DOCS=<checkout> ./mutants.py run <part> <parts>
+
+Run it on a clean checkout: it edits the sources and puts them back. "Noticed" means
+that something else reaches the Go side, or nothing at all. A change that is not
+noticed goes to the unit tests and the published vectors after that.
+"""
+import concurrent.futures, hashlib, os, pathlib, re, resource, struct, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent
+BIN = ROOT / "target/release/examples"
+INSTRUMENT = sorted((ROOT / "src").glob("*.rs"))
+RUNTIME = sorted((ROOT / "runtime/src").glob("*.rs"))
+
+SWAPS = [
+    (r" < ", [" <= "]), (r" <= ", [" < "]), (r" > ", [" >= "]), (r" >= ", [" > "]),
+    (r" == ", [" != "]), (r" != ", [" == "]), (r" && ", [" || "]), (r" \|\| ", [" && "]),
+    (r" \+ ", [" - "]), (r" - ", [" + "]), (r" \* ", [" + "]), (r" / ", [" * "]), (r" % ", [" / "]),
+    (r" \+= ", [" -= "]), (r" -= ", [" += "]), (r" & ", [" | "]), (r" \| ", [" & "]), (r" \^ ", [" & "]),
+    (r" << ", [" >> "]), (r" >> ", [" << "]), (r"\.\.=", [".."]),
+    (r"\btrue\b", ["false"]), (r"\bfalse\b", ["true"]), (r"(?<![\w)\]!=])!(?=[\w(])", [""]),
+    (r"\.is_some\(\)", [".is_none()"]), (r"\.is_none\(\)", [".is_some()"]),
+    (r"\.all\(", [".any("]), (r"\.any\(", [".all("]), (r"\.min\(", [".max("]), (r"\.max\(", [".min("]),
+    (r"\.is_none_or\(", [".is_some_and("]), (r"\.is_some_and\(", [".is_none_or("]),
+]
+NUMBER = re.compile(r"(?<![\w.\"'])(0x[0-9A-Fa-f_]+|\d[\d_]*)(?=[^\w\"'.]|\.\.|$)")
+STATEMENT = re.compile(r"^\s*(?!(?:let|use|return|const|static|pub|type|break|continue|mod|extern|else|unreachable|assert)\b)[\w*&(].*;$")
+
+
+def code_of(line):
+    """The line without a comment, its strings blanked."""
+    out, quoted, i = [], False, 0
+    while i < len(line):
+        c = line[i]
+        if quoted:
+            if c == "\\":
+                out.append("  "); i += 2; continue
+            quoted = c != '"'
+            out.append(" " if quoted else '"')
+        elif line.startswith("//", i):
+            break
+        else:
+            quoted = c == '"'
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def mutants(path):
+    """(line number, column, end, replacement) for every change of a file."""
+    for number, line in enumerate(path.read_text().splitlines()):
+        if line.startswith("#[cfg(test)]"):
+            return
+        code = code_of(line)
+        if code.lstrip().startswith("#"):
+            continue
+        for pattern, news in SWAPS:
+            for m in re.finditer(pattern, code):
+                for new in news:
+                    yield number, m.start(), m.end(), new
+        for m in NUMBER.finditer(code):
+            # The length of an array only decides whether it compiles.
+            if re.search(r"; $", code[: m.start()]) and code[m.end() :].startswith("]"):
+                continue
+            text = m.group().replace("_", "")
+            new = hex(int(text, 16) + 1) if text.startswith("0x") else str(int(text) + 1)
+            yield number, m.start(), m.end(), new
+        if STATEMENT.match(code) and all(code.count(a) == code.count(b) for a, b in ("()", "[]", "{}")):
+            indent = len(code) - len(code.lstrip())
+            yield number, indent, len(code.rstrip()), ""
+
+
+def everything():
+    return [(path, *change) for path in INSTRUMENT + RUNTIME for change in mutants(path)]
+
+
+def shown(mutant):
+    path, number, start, end, new = mutant
+    line = path.read_text().splitlines()[number]
+    changed = (line[:start] + "⟦" + line[start:end] + "→" + (new or "nothing") + "⟧" + line[end:]).strip()
+    return f"{path.relative_to(ROOT)}:{number + 1}: {changed}"
+
+
+def limits():
+    if sys.platform == "linux":
+        resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+
+
+def commands(path, work):
+    """The commands whose output shows what a file does: quick ones, then long."""
+    slow = [["cases", "0", "2000"], ["cases", "batches", "0", "250"], ["cases", "admitted", "0", "200"]]
+    if path in RUNTIME:
+        quick = [["cases", "0", "300"], ["cases", "batches", "0", "30"], ["cases", "admitted", "0", "30"]]
+        quick += [["trees", "0", "500"], ["encodings", "0", "5000"], ["programs", "0", "400"]]
+        return quick, slow + [["programs", "accesses"], ["programs", "growth"], ["encodings", "0", "40000"]]
+    quick = [["outcomes", "run", str(work / "edges"), "0", str(work / "0")]]
+    quick += [["outcomes", "run", str(work / "bases"), "20000", str(work / "1")]]
+    return quick, slow + [["programs", "0", "2000"]]
+
+
+def output(command):
+    """A digest of what a command writes, or how it ended without it."""
+    try:
+        done = subprocess.run([BIN / command[0], *command[1:]], capture_output=True, timeout=240, preexec_fn=limits)
+    except subprocess.TimeoutExpired:
+        return "no end"
+    if done.returncode != 0:
+        return "failed"
+    out = done.stdout
+    if command[0] == "outcomes":
+        out = pathlib.Path(command[-1]).read_bytes()
+    if command[0] == "programs":  # in any order
+        records, at = [], 0
+        while at < len(out):
+            size = 4 + struct.unpack_from(">I", out, at)[0]
+            records.append(out[at : at + size])
+            at += size
+        out = b"".join(sorted(records))
+    return hashlib.sha256(out).hexdigest()
+
+
+def same(commands, known):
+    """Whether every command writes what it did. They run side by side."""
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        return all(out == known[str(command)] for command, out in zip(commands, pool.map(output, commands)))
+
+
+def build():
+    command = ["cargo", "build", "--quiet", "--release", "--locked", "--workspace", "--examples"]
+    return subprocess.run(command, cwd=ROOT, capture_output=True).returncode == 0
+
+
+def tests():
+    """Whether the unit tests and the published vectors pass."""
+    command = ["cargo", "test", "--quiet", "--release", "--locked", "--workspace"]
+    try:
+        return subprocess.run(command, cwd=ROOT, capture_output=True, timeout=900).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def run(part, parts):
+    vectors = pathlib.Path(os.environ["ZENO_DOCS"]) / "wasm-vm/execution-conformance-v1.json"
+    chosen = everything()[part::parts]
+    counts = dict.fromkeys(("not compiled", "noticed", "noticed by the tests", "not noticed"), 0)
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        assert build() and tests(), "the code as it is has to pass"
+        subprocess.run([BIN / "outcomes", "bases", vectors, "1500", work / "bases"], check=True)
+        subprocess.run([BIN / "outcomes", "edges", "4000", work / "edges"], check=True)
+        known = {}
+        for path in INSTRUMENT[0], RUNTIME[0]:
+            for command in sum(commands(path, work), []):
+                known[str(command)] = output(command)
+                assert len(known[str(command)]) == 64, command
+        for mutant in chosen:
+            path, number, start, end, new = mutant
+            before = path.read_text()
+            lines = before.splitlines(keepends=True)
+            lines[number] = lines[number][:start] + new + lines[number][end:]
+            try:
+                path.write_text("".join(lines))
+                if not build():
+                    result = "not compiled"
+                elif not all(same(part, known) for part in commands(path, work)):
+                    result = "noticed"
+                elif not tests():
+                    result = "noticed by the tests"
+                else:
+                    result = "not noticed"
+            finally:
+                path.write_text(before)
+            counts[result] += 1
+            if result.startswith("not n") or result.endswith("tests"):
+                print(f"{result}: {shown(mutant)}", flush=True)
+        print(f"part {part} of {parts}: {counts}", flush=True)
+
+
+if sys.argv[1:] == ["list"]:
+    for mutant in everything():
+        print(shown(mutant))
+elif len(sys.argv) == 4 and sys.argv[1] == "run":
+    run(int(sys.argv[2]), int(sys.argv[3]))
+else:
+    sys.exit(__doc__)

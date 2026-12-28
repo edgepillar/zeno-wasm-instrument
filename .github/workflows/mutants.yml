@@ -1,0 +1,34 @@
+name: mutants
+
+# Which single changes of the two libraries do the comparisons with Go not notice?
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  change:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    env:
+      ZENO_DOCS: ${{ github.workspace }}/zeno-docs
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: crate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Zeno-L2/zeno-docs
+          ref: dfd12b806e6a222ff18d7624bb57ca302b149947
+          path: zeno-docs
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./mutants.py run ${{ matrix.part }} 20
+        working-directory: crate
