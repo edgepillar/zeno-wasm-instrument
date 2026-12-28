@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -332,6 +333,9 @@ func TestSimulators(t *testing.T) {
 	modules := map[types.Hash][]byte{}
 	statuses := map[string]int{}
 	ran, different, questions, unanswered, broken := 0, 0, 0, 0, 0
+	// With this limit the Rust side forgets what it compiled and asks for it again.
+	forgets, again := os.Getenv("ZENO_TEST_MAX_COMPILED") != "", 0
+	isCode := func(m simipc.Message) bool { _, code := m.(simipc.CodeRequest); return code }
 	for {
 		var c simCase
 		if err := lines.Decode(&c); errors.Is(err, io.EOF) {
@@ -377,6 +381,9 @@ func TestSimulators(t *testing.T) {
 			silent := random.Intn(60)
 			// The question whose answer ends the session, and what is wrong with it.
 			hostile, how := random.Intn(100), random.Intn(spoils)
+			if forgets {
+				silent, hostile = math.MaxInt, math.MaxInt
+			}
 			exits := [2]int{}
 			ask := func(i int, s side) []simipc.Message {
 				if err := simipc.WriteMessage(s.conn, request); err != nil {
@@ -434,6 +441,10 @@ func TestSimulators(t *testing.T) {
 				finish(sides)
 			}
 			questions += len(goSaid) - 1
+			if forgets {
+				again += len(rustSaid) - len(goSaid)
+				goSaid, rustSaid = slices.DeleteFunc(goSaid, isCode), slices.DeleteFunc(rustSaid, isCode)
+			}
 			same := len(goSaid) == len(rustSaid) && reflect.DeepEqual(goSaid[len(goSaid)-1], rustSaid[len(rustSaid)-1])
 			// Without an answer both stop, but not always at the same question.
 			if same && len(goSaid)-1 <= min(silent, hostile) {
@@ -474,6 +485,9 @@ func TestSimulators(t *testing.T) {
 				}
 			}
 		}
+	}
+	if forgets && again == 0 {
+		t.Error("no code was asked for again")
 	}
 	t.Logf("%d simulations with %d questions, %d of them without an answer and %d with a wrong one, %d different; %v", ran, questions, unanswered, broken, different, statuses)
 	if ran == 0 {

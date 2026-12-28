@@ -209,6 +209,24 @@ fn a_long_log_becomes_one_entry() {
     }
 }
 
+/// A state that lost its last key is an entry with nothing in it.
+#[test]
+fn an_empty_state_is_written_anew() {
+    let directory = Directory::new("empty");
+    let (mut log, contents) = open(&directory.0).unwrap();
+    let mut state = contents.state;
+    for value in [Some(vec![1]), None] {
+        let root = state.apply(&[(path(1), value.clone())]).unwrap();
+        let writes = Writes::from([(path(1), value)]);
+        log.append(&root, &writes, &[]).unwrap();
+    }
+    log.compact(&state, std::iter::empty(), || {}).unwrap();
+    drop(log);
+    let (_, contents) = open(&directory.0).unwrap();
+    assert_eq!(contents.state.tree().root(), EMPTY);
+    assert_eq!((contents.state.values().len(), contents.dropped), (0, 0));
+}
+
 /// A power loss can leave any of the pages of what was written last, with zeros in the
 /// place of the others, and the old length or the new one.
 #[test]

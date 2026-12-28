@@ -76,10 +76,18 @@ export SIMULATOR=$here/target/release/zeno-wasm-worker
 "$examples/cases" 0 "$simulated" > "$work/pipe" &
 CASES_FILE=$work/pipe go_test 'TestSimulators.*' ./worker
 wait $!
+# Again with limits so low that the simulator starts its runtime anew all the time.
+"$examples/cases" 0 $((simulated / 5 + 1)) > "$work/pipe" &
+ZENO_TEST_MAX_COMPILED=0 CASES_FILE=$work/pipe go_test 'TestSimulators.*' ./worker
+wait $!
 go_test 'TestRustSimulator.*' ./internal/gateway
 export WORKER=$SIMULATOR
 "$examples/cases" admitted 0 "$sessions" > "$work/pipe" &
 BATCHES_FILE=$work/pipe go_test 'TestSessions.*' ./internal/batch
+wait $!
+# The worker writes its log anew as well then.
+"$examples/cases" admitted 0 $((sessions / 5 + 1)) > "$work/pipe" &
+ZENO_TEST_MAX_COMPILED=0 ZENO_TEST_COMPACT_ABOVE=0 BATCHES_FILE=$work/pipe go_test TestSessions ./internal/batch
 wait $!
 
 export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases

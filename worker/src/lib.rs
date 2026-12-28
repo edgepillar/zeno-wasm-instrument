@@ -8,12 +8,26 @@ pub mod roots;
 pub mod session;
 pub mod simulate;
 
-use std::io::{BufReader, Read, Write};
+use std::{
+    env,
+    io::{BufReader, Read, Write},
+};
 
 use channel::Channel;
 
 /// How much code a runtime compiles before a new one takes its place.
-const MAX_COMPILED: usize = 16 << 20;
+const MAX_COMPILED: u64 = 16 << 20;
+
+/// A limit, or the lower one a test sets, which else takes megabytes to get there. The
+/// domain worker and the gateway start this program with an empty environment.
+fn limit(name: &str, limit: u64) -> u64 {
+    let set = env::var(name).ok().and_then(|value| value.parse().ok());
+    set.map_or(limit, |lower: u64| lower.min(limit))
+}
+
+fn max_compiled() -> usize {
+    limit("ZENO_TEST_MAX_COMPILED", MAX_COMPILED) as usize
+}
 
 /// The channel is at its end, a batch halted, or the configuration is one this
 /// program refuses. The numbers are those of `internal/ipc/exit.go`.

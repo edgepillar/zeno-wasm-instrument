@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -60,6 +61,7 @@ const (
 	frameValue       = 0x88
 	frameProofs      = 0x89
 	frameFailed      = 0x8A
+	frameProgress    = 0x8B
 
 	unknownRoot = 1
 	sessionID   = 7
@@ -89,6 +91,8 @@ type stf struct {
 	conn   net.Conn
 	cmd    *exec.Cmd
 	anchor types.Hash
+	// How many frames it was sent, and how many times it said that it goes on.
+	sent, progress int
 }
 
 func startWorker(t *testing.T) *stf {
@@ -134,7 +138,16 @@ func openWorker(t *testing.T, dir string) *stf {
 
 func (w *stf) send(kind byte, parts ...[]byte) {
 	body := append([]byte{kind}, bytes.Join(parts, nil)...)
-	if _, err := w.conn.Write(append(u32(len(body)), body...)); err != nil {
+	frame := append(u32(len(body)), body...)
+	// Now and then a frame comes in two pieces, the first of them a part of its length.
+	if w.sent++; w.sent%50 == 0 {
+		if _, err := w.conn.Write(frame[:1+w.sent/50%3]); err != nil {
+			w.t.Fatalf("send 0x%02x: %v", kind, err)
+		}
+		time.Sleep(time.Millisecond)
+		frame = frame[1+w.sent/50%3:]
+	}
+	if _, err := w.conn.Write(frame); err != nil {
 		w.t.Fatalf("send 0x%02x: %v", kind, err)
 	}
 }
@@ -154,6 +167,10 @@ func (w *stf) receive() (byte, []byte) {
 func (w *stf) expect(kind byte) []byte {
 	w.t.Helper()
 	got, body := w.receive()
+	for got == frameProgress && len(body) == 0 && (kind == frameHello || kind == frameAccepted) {
+		w.progress++
+		got, body = w.receive()
+	}
 	if got != kind {
 		w.t.Fatalf("frame 0x%02x %q, want 0x%02x", got, body, kind)
 	}
@@ -654,8 +671,12 @@ func TestSessions(t *testing.T) {
 				before := steps[anchorAt].batch.Commitment.PreStateRoot
 				root := pending[to]
 				w.send(frameAccept, root[:])
+				went := w.progress
 				if got := types.Hash(w.expect(frameAccepted)); got != root {
 					t.Fatalf("accepted %s", got)
+				}
+				if w.progress > went {
+					counts["log written anew"]++
 				}
 				pending, anchorAt = pending[to+1:], anchorAt+to+1
 				counts["accepted"]++
@@ -707,6 +728,9 @@ func TestSessions(t *testing.T) {
 	t.Logf("%d inputs, %d batches equal; %v", inputs, batches, counts)
 	if batches == 0 {
 		t.Fatal("no batch")
+	}
+	if os.Getenv("ZENO_TEST_COMPACT_ABOVE") != "" && counts["log written anew"] == 0 {
+		t.Fatal("no log was written anew")
 	}
 }
 
@@ -842,7 +866,11 @@ func TestSessionsRefuse(t *testing.T) {
 		"bytes behind a root":        {func(w *stf) { w.send(frameAccept, empty[:], []byte{0}) }, gone, 1},
 		"a proof of nothing":         {func(w *stf) { w.send(frameProve, empty[:], u16(0)) }, gone, 1},
 		"129 proofs":                 {func(w *stf) { w.send(frameProve, empty[:], u16(129), make([]byte, 129*32)) }, gone, 1},
-		"a frame above 2 MiB":        {func(w *stf) { _, _ = w.conn.Write(append(u32(2<<20+1), frameRead)) }, gone, 1},
+		"a frame that breaks off": {func(w *stf) {
+			_, _ = w.conn.Write(u32(9)[:3])
+			_ = w.conn.(*net.UnixConn).CloseWrite()
+		}, gone, 1},
+		"a frame above 2 MiB": {func(w *stf) { _, _ = w.conn.Write(append(u32(2<<20+1), frameRead)) }, gone, 1},
 	} {
 		w := openWorker(t, t.TempDir())
 		c.do(w)
@@ -869,6 +897,8 @@ func TestSessionsRefuse(t *testing.T) {
 		"a state somebody has open": {"testnet", dir, 1},
 		"a file as directory":       {"testnet", os.Args[0], 1},
 		"mainnet":                   {"mainnet", t.TempDir(), 78},
+		"no network":                {"", t.TempDir(), 1},
+		"no directory":              {"testnet", "", 1},
 		"a damaged state":           {"testnet", damaged, 78},
 	} {
 		w := startWorker(t)

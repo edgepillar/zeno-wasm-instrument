@@ -15,10 +15,10 @@ use zeno_wasm_runtime::{
 };
 
 use crate::{
-    EXIT_BROKEN, EXIT_CONFIG, MAX_COMPILED,
+    EXIT_BROKEN, EXIT_CONFIG,
     channel::{Channel, ensure, whole},
     frame::Broken,
-    network,
+    max_compiled, network,
 };
 
 pub const CONFIG: u8 = 0x41;
@@ -193,6 +193,7 @@ pub fn serve(channel: Channel<impl Read + 'static, impl Write + 'static>, config
     let channel = &gateway.channel;
     let new_runtime = || Runtime::new(&network).with_sources(gateway.clone());
     let mut runtime = new_runtime();
+    let max_compiled = max_compiled();
     let mut session = || -> Result<(), Broken> {
         channel.send(READY, &[])?;
         loop {
@@ -214,7 +215,7 @@ pub fn serve(channel: Channel<impl Read + 'static, impl Write + 'static>, config
                     channel.send(FAILED, &[&len, reason.as_bytes()].concat())?;
                 }
             }
-            if runtime.compiled_bytes() > MAX_COMPILED {
+            if runtime.compiled_bytes() > max_compiled {
                 runtime = new_runtime();
             }
         }

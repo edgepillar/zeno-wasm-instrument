@@ -34,11 +34,12 @@ use zeno_wasm_runtime::{
 };
 
 use crate::{
-    EXIT_BROKEN, EXIT_CONFIG, EXIT_HALTED, MAX_COMPILED,
+    EXIT_BROKEN, EXIT_CONFIG, EXIT_HALTED,
     channel::{Channel, ensure, whole},
     frame::Broken,
+    limit,
     log::{Contents, Log},
-    network,
+    max_compiled, network,
     roots::Roots,
 };
 
@@ -177,6 +178,7 @@ struct Worker<R, W> {
     roots: Roots,
     log: Log,
     open: Option<Open>,
+    max_compiled: usize,
 }
 
 fn refused<T>(why: impl Display) -> Result<T, Stop> {
@@ -288,7 +290,7 @@ impl<R: Read, W: Write> Worker<R, W> {
             self.deployed.push(module.clone());
             self.modules.0.borrow_mut().insert(sha3(&[&module]), module);
         }
-        if self.runtime.compiled_bytes() > MAX_COMPILED {
+        if self.runtime.compiled_bytes() > self.max_compiled {
             self.runtime = Self::new_runtime(&self.network, &self.modules);
         }
         Ok(())
@@ -431,7 +433,7 @@ pub fn serve(channel: Channel<impl Read, impl Write>, open: &[u8]) -> u8 {
     // When nobody hears it, nobody waits either, and the answer to `Open` fails.
     let progress = || drop(channel.send(PROGRESS, &[]));
     let opened = Log::open(&opening.directory, opening.domain, &network, progress);
-    let (log, contents) = match opened {
+    let (mut log, contents) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             eprintln!("{name}: the state cannot be opened: {error}");
@@ -442,6 +444,7 @@ pub fn serve(channel: Channel<impl Read, impl Write>, open: &[u8]) -> u8 {
             };
         }
     };
+    log.compact_above = limit("ZENO_TEST_COMPACT_ABOVE", log.compact_above);
     if contents.dropped > 0 {
         eprintln!(
             "{name}: the last {} bytes of the log are of no whole entry",
@@ -461,6 +464,7 @@ pub fn serve(channel: Channel<impl Read, impl Write>, open: &[u8]) -> u8 {
         roots: Roots::new(state),
         log,
         open: None,
+        max_compiled: max_compiled(),
     };
     match worker.serve() {
         Ok(()) | Err(Stop::Broken(Broken::Closed)) => 0,

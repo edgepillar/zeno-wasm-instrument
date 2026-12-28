@@ -22,7 +22,7 @@ the executor and the gateway do.
 `executor` changes the lines the prototype of the executor has and the release does
 not. The tests of the package judge, then random chains, then the rest of the loop's.
 """
-import concurrent.futures, hashlib, json, os, pathlib, re, resource, signal, struct, subprocess, sys, tempfile
+import concurrent.futures, hashlib, json, os, pathlib, re, resource, shutil, signal, struct, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 BIN = ROOT / "target/release/examples"
@@ -215,22 +215,23 @@ def go_tests(work):
         "worker": ["simulator"],
         "internal/gateway": ["simulator_gateway"],
     }
-    tests = [("internal/batch", "TestSessions"), ("internal/batch", "TestSessionsRefuse")]
-    tests += [("worker", "TestSimulators.*"), ("internal/gateway", "TestRustSimulator.*")]
+    low = {"ZENO_TEST_MAX_COMPILED": "0", "ZENO_TEST_COMPACT_ABOVE": "0"}
+    tests = [("internal/batch", "TestSessions", {}), ("internal/batch", "TestSessionsRefuse", {}), ("internal/batch", "TestSessions", low)]
+    tests += [("worker", "TestSimulators.*", {}), ("worker", "TestSimulators.*", low), ("internal/gateway", "TestRustSimulator.*", {})]
     replace = {f"{executor}/{p}/zz_{n}_test.go": f"{ROOT}/go/{n}_test.go" for p, names in files.items() for n in names}
     (work / "overlay.json").write_text(json.dumps({"Replace": replace}))
     for package in files:
         command = ["go", "test", "-c", "-overlay", work / "overlay.json", "-o", work / package.replace("/", "-"), f"./{package}"]
         subprocess.run(command, cwd=executor, check=True)
-    for name, arguments in ("BATCHES_FILE", ["admitted", "0", "80"]), ("CASES_FILE", ["0", "300"]):
+    for name, arguments in ("BATCHES_FILE", ["admitted", "0", "250"]), ("CASES_FILE", ["0", "300"]):
         with open(work / name, "wb") as out:
             subprocess.run([BIN / "cases", *arguments], stdout=out, stderr=subprocess.DEVNULL, check=True)
         os.environ[name] = str(work / name)
     os.environ["WORKER"] = os.environ["SIMULATOR"] = str(ROOT / "target/release/zeno-wasm-worker")
 
-    def passes(package, test):
+    def passes(package, test, limits):
         command = [work / package.replace("/", "-"), "-test.run", f"^{test}$", "-test.timeout", "170s"]
-        child = subprocess.Popen(command, cwd=executor / package, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        child = subprocess.Popen(command, cwd=executor / package, env={**os.environ, **limits}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             return child.wait(180) == 0
         except subprocess.TimeoutExpired:
@@ -249,6 +250,8 @@ def against_the_worker(part, parts):
     counts = dict.fromkeys(("not compiled", "noticed", "noticed from Go", "not noticed"), 0)
     build_it = ["cargo", "build", "--quiet", "--release", "--locked", "-p", "zeno-wasm-worker"]
     test_it = ["cargo", "test", "--quiet", "--release", "--locked", "-p", "zeno-wasm-worker"]
+    # What the worker asks of the system shows only where strace is.
+    durable = [str(ROOT / "worker/durable.py")] if shutil.which("strace") else ["true"]
 
     def passes(command):
         try:
@@ -257,7 +260,7 @@ def against_the_worker(part, parts):
             return False
 
     with tempfile.TemporaryDirectory() as work:
-        assert build() and passes(build_it) and passes(test_it), "the code as it is has to pass"
+        assert build() and passes(build_it) and passes(test_it) and passes(durable), "the code as it is has to pass"
         from_go = go_tests(pathlib.Path(work))
         assert from_go(), "the code as it is has to pass"
         for mutant in everything(WORKER)[part::parts]:
@@ -265,7 +268,7 @@ def against_the_worker(part, parts):
             try:
                 if not passes(build_it):
                     result = "not compiled"
-                elif not passes(test_it):
+                elif not (passes(test_it) and passes(durable)):
                     result = "noticed"
                 else:
                     result = "not noticed" if from_go() else "noticed from Go"

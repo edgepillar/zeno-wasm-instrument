@@ -75,6 +75,8 @@ jobs:
           go-version-file: zeno/zeno-executor/go.mod
           cache-dependency-path: zeno/zeno-executor/go.sum
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends strace
+        if: inputs.mode == 'worker'
       - run: ./mutants.py "$MODE" ${{ matrix.part }} 20
         working-directory: crate
         env:

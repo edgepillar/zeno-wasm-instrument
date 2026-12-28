@@ -74,6 +74,10 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --release --locked --workspace
         working-directory: crate
+      # Every step of the worker's log, on the disk before it says that it is done.
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends strace
+      - run: ./worker/durable.py
+        working-directory: crate
       - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS" "$BATCHES" "$SIMULATED" "$SESSIONS" "$PROGRAMS"
         working-directory: crate
         env:
