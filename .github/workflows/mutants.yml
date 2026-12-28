@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run: the comparisons judge; vectors: the execution vectors do; worker: change the worker"
+        description: "run: the comparisons judge; vectors: the execution vectors do; worker: change the worker; executor: change the prototype of the executor"
         default: run
       vectors:
         description: A commit of edgepillar/zeno-executor whose vectors to use, or none for the published ones
@@ -53,15 +53,24 @@ jobs:
           ref: zeno-exec-v0.1.1
           path: zeno/zeno-executor
           persist-credentials: false
+      # With its history, for the lines the release does not have.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        if: inputs.mode == 'worker'
+        if: inputs.mode == 'executor'
+        with:
+          repository: edgepillar/zeno-executor
+          ref: stf-worker
+          fetch-depth: 0
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: inputs.mode == 'worker' || inputs.mode == 'executor'
         with:
           repository: digitalSloth/go-zenon
           ref: 1622f4339e3aa6729714234dab002cdc5d946d0c
           path: zenon-network/go-zenon
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: inputs.mode == 'worker'
+        if: inputs.mode == 'worker' || inputs.mode == 'executor'
         with:
           go-version-file: zeno/zeno-executor/go.mod
           cache-dependency-path: zeno/zeno-executor/go.sum

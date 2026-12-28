@@ -5,6 +5,7 @@
     ZENO_DOCS=<checkout> ./mutants.py run <part> <parts>
     ZENO_DOCS=<checkout> ./mutants.py vectors <part> <parts>
     ZENO_EXECUTOR=<checkout at f229340> ./mutants.py worker <part> <parts>
+    ZENO_EXECUTOR=<checkout of stf-worker> ./mutants.py executor <part> <parts>
 
 Run it on a clean checkout: it edits the sources and puts them back.
 
@@ -17,6 +18,9 @@ tests and the published vectors after that.
 
 `worker` changes the worker. Its own tests judge, then the Go tests that drive it as
 the executor and the gateway do.
+
+`executor` changes the lines the prototype of the executor has and the release does
+not. The tests of the package judge, then random chains, then the rest of the loop's.
 """
 import concurrent.futures, hashlib, json, os, pathlib, re, resource, signal, struct, subprocess, sys, tempfile
 
@@ -25,6 +29,7 @@ BIN = ROOT / "target/release/examples"
 INSTRUMENT = sorted((ROOT / "src").glob("*.rs"))
 RUNTIME = sorted((ROOT / "runtime/src").glob("*.rs"))
 WORKER = sorted((ROOT / "worker/src").glob("*.rs"))
+RELEASE = "f229340d6544e69a1fd94a090ba32579f9bf1d2f"
 
 SWAPS = [
     (r" < ", [" <= "]), (r" <= ", [" < "]), (r" > ", [" >= "]), (r" >= ", [" > "]),
@@ -39,6 +44,12 @@ SWAPS = [
 ]
 NUMBER = re.compile(r"(?<![\w.\"'])(0x[0-9A-Fa-f_]+|\d[\d_]*)(?=[^\w\"'.]|\.\.|$)")
 STATEMENT = re.compile(r"^\s*(?!(?:let|use|return|const|static|pub|type|break|continue|mod|extern|else|unreachable|assert)\b)[\w*&(].*;$")
+
+
+GO_STATEMENT = re.compile(
+    r"^\s*(?!(?:return|if|for|switch|case|default|var|const|type|func|package|import|else|break|continue|goto)\b)"
+    r"(?:defer |go )?[\w*.\[\]]+(?:, [\w.\[\]]+)*(?: [-+|&]?= .*|\(.*\)|\+\+|--)$"
+)
 
 
 def code_of(line):
@@ -60,11 +71,13 @@ def code_of(line):
     return "".join(out)
 
 
-def mutants(path):
+def mutants(path, only=None):
     """(line number, column, end, replacement) for every change of a file."""
     for number, line in enumerate(path.read_text().splitlines()):
         if line.startswith("#[cfg(test)]"):
             return
+        if only is not None and number not in only:
+            continue
         code = code_of(line)
         if code.lstrip().startswith("#"):
             continue
@@ -79,7 +92,10 @@ def mutants(path):
             text = m.group().replace("_", "")
             new = hex(int(text, 16) + 1) if text.startswith("0x") else str(int(text) + 1)
             yield number, m.start(), m.end(), new
-        if STATEMENT.match(code) and all(code.count(a) == code.count(b) for a, b in ("()", "[]", "{}")):
+        if path.suffix == ".go" and re.match(r"^(import|package|\t\")", code):
+            continue
+        statement = GO_STATEMENT if path.suffix == ".go" else STATEMENT
+        if statement.match(code.rstrip()) and all(code.count(a) == code.count(b) for a, b in ("()", "[]", "{}")):
             indent = len(code) - len(code.lstrip())
             yield number, indent, len(code.rstrip()), ""
 
@@ -92,7 +108,8 @@ def shown(mutant):
     path, number, start, end, new = mutant
     line = path.read_text().splitlines()[number]
     changed = (line[:start] + "⟦" + line[start:end] + "→" + (new or "nothing") + "⟧" + line[end:]).strip()
-    return f"{path.relative_to(ROOT)}:{number + 1}: {changed}"
+    name = path.relative_to(ROOT) if ROOT in path.parents else path.relative_to(os.environ["ZENO_EXECUTOR"])
+    return f"{name}:{number + 1}: {changed}"
 
 
 # A change can make a test take all the memory there is, and with it the machine.
@@ -260,6 +277,75 @@ def against_the_worker(part, parts):
     print(f"part {part} of {parts}: {counts}", flush=True)
 
 
+def prototype():
+    """Every change of a line that the release does not have."""
+    executor = pathlib.Path(os.environ["ZENO_EXECUTOR"])
+    diff = ["git", "diff", "--unified=0", "--no-color", RELEASE, "--", "*.go", ":!*_test.go"]
+    lines, path = {}, None
+    for line in subprocess.run(diff, cwd=executor, capture_output=True, text=True, check=True).stdout.splitlines():
+        if line.startswith("+++ b/"):
+            path = executor / line[6:]
+        elif m := re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line):
+            first, count = int(m[1]) - 1, int(m[2] or 1)
+            lines.setdefault(path, set()).update(range(first, first + count))
+    return [(path, *change) for path, only in sorted(lines.items()) for change in mutants(path, only)]
+
+
+def against_the_executor(part, parts):
+    executor = pathlib.Path(os.environ["ZENO_EXECUTOR"])
+    os.environ["STF_WORKER"] = str(ROOT / "target/release/zeno-wasm-worker")
+    counts = dict.fromkeys(("not compiled", "noticed", "noticed by the chains", "noticed by the loop", "not noticed"), 0)
+
+    def passes(*arguments, seconds=600, **more):
+        child = subprocess.Popen(
+            ["go", *arguments], cwd=executor, env={**os.environ, **more},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            return child.wait(seconds) == 0
+        except subprocess.TimeoutExpired:
+            return False
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def package(path):
+        name = str(path.parent.relative_to(executor))
+        return name == "runtime" or passes("test", "-count=1", "-timeout=240s", f"./{name}")
+
+    def chains():
+        worlds = dict(STF_WORLDS="25", STF_REORGS="25", STF_FIRST="1")
+        return passes("test", "-count=1", "-timeout=240s", "-run=TestSTFWorlds", "./runtime", **worlds)
+
+    def loop():
+        return passes("test", "-count=1", "-timeout=560s", "-failfast", "-skip=TestSTFWorlds", "./runtime")
+
+    assert subprocess.run(["cargo", "build", "--release", "--locked", "-p", "zeno-wasm-worker"], cwd=ROOT).returncode == 0
+    chosen = prototype()[part::parts]
+    assert chains() and loop() and all(package(path) for path in {m[0] for m in chosen}), "the code as it is has to pass"
+    for mutant in chosen:
+        before = change(mutant)
+        try:
+            if not passes("build", "./..."):
+                result = "not compiled"
+            elif not package(mutant[0]):
+                result = "noticed"
+            elif not chains():
+                result = "noticed by the chains"
+            else:
+                result = "not noticed" if loop() else "noticed by the loop"
+        finally:
+            mutant[0].write_text(before)
+        counts[result] += 1
+        if result == "not noticed":
+            print(f"{result}: {shown(mutant)}", flush=True)
+        if sum(counts.values()) % 10 == 0:
+            print(f"so far: {counts}", flush=True)
+    print(f"part {part} of {parts}: {counts}", flush=True)
+
+
 def change(mutant):
     """Makes a change and returns the text of the file before it."""
     path, number, start, end, new = mutant
@@ -307,7 +393,11 @@ def run(part, parts):
 if sys.argv[1:] == ["list"]:
     for mutant in everything(INSTRUMENT + RUNTIME + WORKER):
         print(shown(mutant))
-elif len(sys.argv) == 4 and sys.argv[1] in ("run", "vectors", "worker"):
-    {"run": run, "vectors": against_vectors, "worker": against_the_worker}[sys.argv[1]](int(sys.argv[2]), int(sys.argv[3]))
+elif sys.argv[1:] == ["list", "executor"]:
+    for mutant in prototype():
+        print(shown(mutant))
+elif len(sys.argv) == 4 and sys.argv[1] in ("run", "vectors", "worker", "executor"):
+    modes = {"run": run, "vectors": against_vectors, "worker": against_the_worker, "executor": against_the_executor}
+    modes[sys.argv[1]](int(sys.argv[2]), int(sys.argv[3]))
 else:
     sys.exit(__doc__)
