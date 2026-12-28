@@ -1,12 +1,12 @@
 name: mutants
 
-# Which single changes of the two libraries do the comparisons with Go not notice?
+# Which single changes of the code does nothing notice?
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run: the comparisons judge; vectors: the execution vectors do"
+        description: "run: the comparisons judge; vectors: the execution vectors do; worker: change the worker"
         default: run
       vectors:
         description: A commit of edgepillar/zeno-executor whose vectors to use, or none for the published ones
@@ -25,6 +25,7 @@ jobs:
         part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     env:
       ZENO_DOCS: ${{ github.workspace }}/zeno-docs
+      ZENO_EXECUTOR: ${{ github.workspace }}/zeno/zeno-executor
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -45,6 +46,25 @@ jobs:
           persist-credentials: false
       - run: cp zeno-executor/plugins/wasm/testdata/execution-conformance-v1.json zeno-docs/wasm-vm/
         if: inputs.vectors != ''
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: inputs.mode == 'worker'
+        with:
+          repository: Zeno-L2/zeno-executor
+          ref: zeno-exec-v0.1.1
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: inputs.mode == 'worker'
+        with:
+          repository: digitalSloth/go-zenon
+          ref: 1622f4339e3aa6729714234dab002cdc5d946d0c
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.mode == 'worker'
+        with:
+          go-version-file: zeno/zeno-executor/go.mod
+          cache-dependency-path: zeno/zeno-executor/go.sum
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: ./mutants.py "$MODE" ${{ matrix.part }} 20
         working-directory: crate

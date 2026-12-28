@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Changes the two libraries in one place at a time and tells which changes no
-comparison can notice, because what the examples write for the Go side stays the
-same.
+"""Changes the code in one place at a time and tells which changes nothing notices.
 
     ZENO_DOCS=<checkout> ./mutants.py list
     ZENO_DOCS=<checkout> ./mutants.py run <part> <parts>
     ZENO_DOCS=<checkout> ./mutants.py vectors <part> <parts>
+    ZENO_EXECUTOR=<checkout at f229340> ./mutants.py worker <part> <parts>
 
-Run it on a clean checkout: it edits the sources and puts them back. "Noticed" means
-that something else reaches the Go side, or nothing at all. A change that is not
-noticed goes to the unit tests and the published vectors after that. With `vectors`
-only the execution vectors judge: a change they do not notice, though `run` does, is
-in a rule that an implementation can get wrong and still pass them.
+Run it on a clean checkout: it edits the sources and puts them back.
+
+`run` changes the two libraries. "Noticed" means that the examples write something
+else for the Go side, or nothing at all. A change that is not noticed goes to the unit
+tests and the published vectors after that.
+
+`vectors` lets only the execution vectors judge: a change they do not notice, though
+`run` does, is in a rule that an implementation can get wrong and still pass them.
+
+`worker` changes the worker. Its own tests judge, then the Go tests that drive it as
+the executor and the gateway do.
 """
-import concurrent.futures, hashlib, os, pathlib, re, resource, struct, subprocess, sys, tempfile
+import concurrent.futures, hashlib, json, os, pathlib, re, resource, signal, struct, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 BIN = ROOT / "target/release/examples"
 INSTRUMENT = sorted((ROOT / "src").glob("*.rs"))
 RUNTIME = sorted((ROOT / "runtime/src").glob("*.rs"))
+WORKER = sorted((ROOT / "worker/src").glob("*.rs"))
 
 SWAPS = [
     (r" < ", [" <= "]), (r" <= ", [" < "]), (r" > ", [" >= "]), (r" >= ", [" > "]),
@@ -78,8 +84,8 @@ def mutants(path):
             yield number, indent, len(code.rstrip()), ""
 
 
-def everything():
-    return [(path, *change) for path in INSTRUMENT + RUNTIME for change in mutants(path)]
+def everything(paths=INSTRUMENT + RUNTIME):
+    return [(path, *change) for path in paths for change in mutants(path)]
 
 
 def shown(mutant):
@@ -184,6 +190,76 @@ def against_vectors(part, parts):
     print(f"part {part} of {parts}: {counts}", flush=True)
 
 
+def go_tests(work):
+    """Builds the Go tests that start the worker, and returns what runs them all."""
+    executor = pathlib.Path(os.environ["ZENO_EXECUTOR"]).resolve()
+    files = {
+        "internal/batch": ["batches", "encodings", "sessions", "trees"],
+        "worker": ["simulator"],
+        "internal/gateway": ["simulator_gateway"],
+    }
+    tests = [("internal/batch", "TestSessions"), ("internal/batch", "TestSessionsRefuse")]
+    tests += [("worker", "TestSimulators.*"), ("internal/gateway", "TestRustSimulator.*")]
+    replace = {f"{executor}/{p}/zz_{n}_test.go": f"{ROOT}/go/{n}_test.go" for p, names in files.items() for n in names}
+    (work / "overlay.json").write_text(json.dumps({"Replace": replace}))
+    for package in files:
+        command = ["go", "test", "-c", "-overlay", work / "overlay.json", "-o", work / package.replace("/", "-"), f"./{package}"]
+        subprocess.run(command, cwd=executor, check=True)
+    for name, arguments in ("BATCHES_FILE", ["admitted", "0", "80"]), ("CASES_FILE", ["0", "300"]):
+        with open(work / name, "wb") as out:
+            subprocess.run([BIN / "cases", *arguments], stdout=out, stderr=subprocess.DEVNULL, check=True)
+        os.environ[name] = str(work / name)
+    os.environ["WORKER"] = os.environ["SIMULATOR"] = str(ROOT / "target/release/zeno-wasm-worker")
+
+    def passes(package, test):
+        command = [work / package.replace("/", "-"), "-test.run", f"^{test}$", "-test.timeout", "170s"]
+        child = subprocess.Popen(command, cwd=executor / package, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return child.wait(180) == 0
+        except subprocess.TimeoutExpired:
+            return False
+        finally:
+            # A worker that hangs outlives the test that started it.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    return lambda: all(passes(*test) for test in tests)
+
+
+def against_the_worker(part, parts):
+    counts = dict.fromkeys(("not compiled", "noticed", "noticed from Go", "not noticed"), 0)
+    build_it = ["cargo", "build", "--quiet", "--release", "--locked", "-p", "zeno-wasm-worker"]
+    test_it = ["cargo", "test", "--quiet", "--release", "--locked", "-p", "zeno-wasm-worker"]
+
+    def passes(command):
+        try:
+            return subprocess.run(command, cwd=ROOT, capture_output=True, timeout=200).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    with tempfile.TemporaryDirectory() as work:
+        assert build() and passes(build_it) and passes(test_it), "the code as it is has to pass"
+        from_go = go_tests(pathlib.Path(work))
+        assert from_go(), "the code as it is has to pass"
+        for mutant in everything(WORKER)[part::parts]:
+            before = change(mutant)
+            try:
+                if not passes(build_it):
+                    result = "not compiled"
+                elif not passes(test_it):
+                    result = "noticed"
+                else:
+                    result = "not noticed" if from_go() else "noticed from Go"
+            finally:
+                mutant[0].write_text(before)
+            counts[result] += 1
+            if result == "not noticed":
+                print(f"{result}: {shown(mutant)}", flush=True)
+    print(f"part {part} of {parts}: {counts}", flush=True)
+
+
 def change(mutant):
     """Makes a change and returns the text of the file before it."""
     path, number, start, end, new = mutant
@@ -229,9 +305,9 @@ def run(part, parts):
 
 
 if sys.argv[1:] == ["list"]:
-    for mutant in everything():
+    for mutant in everything(INSTRUMENT + RUNTIME + WORKER):
         print(shown(mutant))
-elif len(sys.argv) == 4 and sys.argv[1] in ("run", "vectors"):
-    (run if sys.argv[1] == "run" else against_vectors)(int(sys.argv[2]), int(sys.argv[3]))
+elif len(sys.argv) == 4 and sys.argv[1] in ("run", "vectors", "worker"):
+    {"run": run, "vectors": against_vectors, "worker": against_the_worker}[sys.argv[1]](int(sys.argv[2]), int(sys.argv[3]))
 else:
     sys.exit(__doc__)
