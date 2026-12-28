@@ -115,8 +115,8 @@ fn a_log_cut_anywhere_ends_at_its_last_whole_entry() {
 }
 
 /// No changed byte goes unnoticed. In the last entry it can be the trace of a crash,
-/// and so can a length that is too long anywhere. Every other one is damage, and
-/// leaves the file as it is.
+/// and so can one in what stands before the body of any. Every other one is damage.
+/// Neither changes the file.
 #[test]
 fn a_log_holds_as_far_as_its_sums() {
     let directory = Directory::new("damage");
@@ -133,22 +133,22 @@ fn a_log_holds_as_far_as_its_sums() {
         }
         let entries = after.iter().rev().find(|(end, ..)| *end <= at as u64);
         let (end, root, modules) = *entries.unwrap();
-        let in_length = at as u64 - end < 8;
+        let in_front = at as u64 - end < 16;
         let in_last = end == after[after.len() - 2].0;
         match open(&directory.0) {
             Ok((_, contents)) => {
-                assert!(in_last || in_length, "a changed byte at {at}");
+                assert!(in_last || in_front, "a changed byte at {at}");
                 assert_eq!(contents.state.tree().root(), root, "a changed byte at {at}");
                 assert_eq!(contents.modules.len(), modules);
                 assert_eq!(contents.dropped, whole.len() as u64 - end);
             }
-            Err(_) => assert!(!in_last || in_length, "a changed byte at {at}"),
+            Err(_) => assert!(!in_last && !in_front, "a changed byte at {at}"),
         }
         assert_eq!(fs::read(directory.file()).unwrap(), bytes);
     }
 
     // A file system can have the length of the last write and zeros in its place.
-    for zeros in [1, 7, 8, 39, 40, 41, 80, 5000] {
+    for zeros in [1, 15, 16, 39, 40, 41, 80, 5000] {
         let bytes = [&whole[..], &vec![0; zeros]].concat();
         fs::write(directory.file(), &bytes).unwrap();
         let contents = open(&directory.0).expect("the zeros are dropped").1;
@@ -209,6 +209,59 @@ fn a_long_log_becomes_one_entry() {
     }
 }
 
+/// A power loss can leave any of the pages of what was written last, with zeros in the
+/// place of the others, and the old length or the new one.
+#[test]
+fn a_log_opens_after_a_power_loss() {
+    let directory = Directory::new("power");
+    let after = write(&directory.0);
+    let whole = fs::read(directory.file()).unwrap();
+    let mut seed = [0; 32];
+    let (mut kept, mut lost) = (0, 0);
+    for (n, pair) in after.windows(2).enumerate() {
+        let [(start, before, _), (end, root, _)] = pair else {
+            unreachable!("two entries");
+        };
+        let (start, end) = (*start as usize, *end as usize);
+        for page in [1, 3, 16, 64] {
+            for round in 0..40 {
+                seed = sha3(&[&seed, &[n as u8, page as u8, round]]);
+                let mut bytes = whole[..end].to_vec();
+                for at in start..end {
+                    let coin = seed[(at / page) % 32] >> ((at / page / 32) % 8);
+                    // In some rounds nearly every page is there.
+                    if coin & 1 == 0 && (round % 2 == 0 || at / page % 32 == 7) {
+                        bytes[at] = 0;
+                    }
+                }
+                if round % 5 == 0 {
+                    bytes.truncate(start + seed[0] as usize * (end - start) / 256);
+                }
+                fs::write(directory.file(), &bytes).unwrap();
+                let contents = open(&directory.0).expect("no damage").1;
+                let found = contents.state.tree().root();
+                let there = bytes == whole[..end];
+                assert_eq!(found, if there { *root } else { *before }, "entry {n}");
+                *(if there { &mut kept } else { &mut lost }) += 1;
+            }
+        }
+    }
+    assert!(lost > 100 && kept + lost == 160 * (after.len() - 1));
+
+    // The head is no different, as long as nothing stands behind it.
+    let head = after[0].0 as usize;
+    for there in 0..=head {
+        let bytes = [&whole[..there], &vec![0; head - there]].concat();
+        fs::write(directory.file(), &bytes).unwrap();
+        let contents = open(&directory.0).expect("an empty log").1;
+        assert_eq!(contents.state.tree().root(), after[0].1);
+        assert_eq!(fs::read(directory.file()).unwrap(), whole[..head]);
+    }
+    let bytes = [&vec![0; head], &whole[head..]].concat();
+    fs::write(directory.file(), &bytes).unwrap();
+    assert!(open(&directory.0).is_err(), "entries without a head");
+}
+
 /// A log that was written anew has the state in parts. One that ends with a part has
 /// no state.
 #[test]
@@ -227,7 +280,7 @@ fn a_state_in_parts_is_whole_or_nothing() {
     let bytes = fs::read(directory.file()).unwrap();
     let (mut end, mut entries) = (52, Vec::new());
     while end < bytes.len() {
-        end += 8 + 32 + u64::from_be_bytes(*bytes[end..].first_chunk().unwrap()) as usize;
+        end += 16 + 32 + u64::from_be_bytes(*bytes[end..].first_chunk().unwrap()) as usize;
         entries.push(end);
     }
     assert_eq!(entries.len(), 2 + 2 + 1, "two parts, the modules, the rest");

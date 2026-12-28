@@ -831,18 +831,28 @@ func TestSessionsRefuse(t *testing.T) {
 		}
 	}
 
-	// What it does not open.
-	dir := t.TempDir()
+	// What it does not open. Another try can help when somebody has the state open or
+	// the file system fails, and in no other case.
+	dir, damaged := t.TempDir(), t.TempDir()
 	first := openWorker(t, dir)
-	for name, open := range map[string][][]byte{
-		"a state somebody has open": {u32(sessionID), field([]byte("testnet")), field([]byte(dir))},
-		"mainnet":                   {u32(sessionID), field([]byte("mainnet")), field([]byte(t.TempDir()))},
-		"a file as directory":       {u32(sessionID), field([]byte("testnet")), field([]byte(os.Args[0]))},
+	if err := os.WriteFile(filepath.Join(damaged, "state.log"), make([]byte, 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		network, directory string
+		exit               int
+	}{
+		"a state somebody has open": {"testnet", dir, 1},
+		"a file as directory":       {"testnet", os.Args[0], 1},
+		"mainnet":                   {"mainnet", t.TempDir(), 78},
+		"a damaged state":           {"testnet", damaged, 78},
 	} {
 		w := startWorker(t)
-		w.send(frameOpen, open...)
-		if n, _ := w.conn.Read(make([]byte, 1)); n != 0 || w.wait() != 78 {
-			t.Errorf("%s: the worker does not refuse it", name)
+		w.send(frameOpen, u32(sessionID), field([]byte(c.network)), field([]byte(c.directory)))
+		if n, _ := w.conn.Read(make([]byte, 1)); n != 0 {
+			t.Errorf("%s: the worker answers", name)
+		} else if code := w.wait(); code != c.exit {
+			t.Errorf("%s: the worker ends with %d", name, code)
 		}
 	}
 	_ = first.conn.Close()

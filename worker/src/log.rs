@@ -3,17 +3,25 @@
 //! then. The whole state is in memory as well.
 //!
 //! ```text
-//! file  := "zeno-stf state 1" ‖ domain:u32 ‖ SHA3-256(network) ‖ entry*
-//! entry := length:u64 ‖ body ‖ SHA3-256(the 32 bytes before the entry ‖ body)
+//! file  := "zeno-stf state 2" ‖ domain:u32 ‖ SHA3-256(network) ‖ entry*
+//! entry := length:u64 ‖ check ‖ body ‖ sum
+//! check := the first 8 bytes of SHA3-256(the sum before ‖ length)
+//! sum   := SHA3-256(the sum before ‖ body)
 //! body  := root ‖ count:u32 ‖ (path ‖ length:u32 ‖ value)* ‖ count:u32 ‖ (length:u32 ‖ module)*
 //! ```
 //!
-//! An entry is synced before anybody hears of it, so a crash can only spoil the last
-//! one, and nothing was built on that. What a crash can leave there is dropped: an
-//! entry that is not all there, one whose sum is wrong, or zeros. A wrong sum with
-//! more behind it is no crash, and such a log does not open. Damage to a length can
-//! look like a crash. The anchor is then an earlier one than the domain worker knows,
-//! and it halts; the file is as it was until the next entry is written.
+//! The sum before the first entry is the last field of the head.
+//!
+//! An entry is synced before anybody hears of it and before the next one is written.
+//! So a crash or a power loss can only spoil the last one, and nothing was built on
+//! that. What it leaves is dropped, whichever of its pages are there: the length does
+//! not fit its check, the file ends before the entry does, or the sum is wrong and the
+//! file ends with the entry. A wrong sum with more behind it is damage, and such a log
+//! does not open.
+//!
+//! A damaged length looks like the trace of a crash. The anchor is then an earlier one
+//! than the domain worker knows, which halts, unless it is the one just before: from
+//! there it can go on. The file is as it was until the next entry is written.
 //!
 //! A log that is written anew has the state in several entries, so that nobody needs
 //! room for all of it twice. All but the last have the root `PART`.
@@ -28,7 +36,7 @@ use zeno_wasm_runtime::{Hash, Malformed, Reader, Store, Writes, sha3};
 
 const NAME: &str = "state.log";
 const NEW_NAME: &str = "state.new";
-const MAGIC: &[u8; 16] = b"zeno-stf state 1";
+const MAGIC: &[u8; 16] = b"zeno-stf state 2";
 const HEAD: usize = 16 + 4 + 32;
 /// The length of a value that is gone.
 const GONE: u32 = u32::MAX;
@@ -42,6 +50,8 @@ const LEAST: usize = 512;
 const PART: Hash = [0xFF; 32];
 /// The shortest body: a root and two counts.
 const SHORTEST: u64 = 32 + 4 + 4;
+/// What stands before a body: its length and the check of it.
+const FRONT: usize = 8 + 8;
 
 pub struct Log {
     directory: PathBuf,
@@ -92,8 +102,10 @@ impl Log {
         let size = file.metadata()?.len();
         let mut found = Vec::new();
         (&file).take(HEAD as u64).read_to_end(&mut found)?;
-        if found.len() < HEAD && head.starts_with(&found) {
-            // It was never whole, so nothing was ever in it.
+        let mut differs = found.iter().zip(&head).skip_while(|(a, b)| a == b);
+        if found != head && size <= HEAD as u64 && differs.all(|(a, _)| *a == 0) {
+            // A crash can leave a part of the head, and zeros in the place of the rest.
+            // It was never whole then, and nothing was ever in the log.
             file.set_len(0)?;
             file.rewind()?;
             file.write_all(&head)?;
@@ -107,8 +119,8 @@ impl Log {
         let mut length = HEAD as u64;
         let mut whole = true;
         let mut from = BufReader::new(&file);
-        while let Some((body, sum)) = entry(&mut from, size.saturating_sub(length))? {
-            let end = length + 8 + body.len() as u64 + 32;
+        while let Some((body, sum)) = entry(&mut from, &last, size.saturating_sub(length))? {
+            let end = length + (FRONT + body.len() + 32) as u64;
             if sha3(&[&last, &body]) != sum {
                 if end < size {
                     return Err(damaged("an entry of the log is damaged"));
@@ -143,7 +155,9 @@ impl Log {
         let writes = writes.iter().map(|(path, value)| (path, value.as_deref()));
         let entry = encode(&self.last, root, writes, modules);
         if self.loose {
+            // The length has to be durable before there is something new behind it.
             self.file.set_len(self.length)?;
+            self.file.sync_all()?;
             self.loose = false;
         }
         self.file.write_all(&entry)?;
@@ -217,7 +231,7 @@ fn encode<'a>(
     writes: impl ExactSizeIterator<Item = (&'a Hash, Option<&'a [u8]>)>,
     modules: &[Vec<u8>],
 ) -> Vec<u8> {
-    let mut out = vec![0; 8];
+    let mut out = vec![0; FRONT];
     out.extend(root);
     out.extend((writes.len() as u32).to_be_bytes());
     for (path, value) in writes {
@@ -230,9 +244,10 @@ fn encode<'a>(
         out.extend((module.len() as u32).to_be_bytes());
         out.extend(module);
     }
-    let length = (out.len() - 8) as u64;
-    out[..8].copy_from_slice(&length.to_be_bytes());
-    let sum = sha3(&[last, &out[8..]]);
+    let length = ((out.len() - FRONT) as u64).to_be_bytes();
+    out[..8].copy_from_slice(&length);
+    out[8..FRONT].copy_from_slice(&check(last, &length));
+    let sum = sha3(&[last, &out[FRONT..]]);
     out.extend(sum);
     out
 }
@@ -248,16 +263,25 @@ fn lock(file: &File) -> io::Result<()> {
     file.try_lock().map_err(held)
 }
 
+/// What stands behind the length of an entry whose sum before is `last`.
+fn check(last: &Hash, length: &[u8; 8]) -> [u8; 8] {
+    *sha3(&[last, length]).first_chunk().expect("32 bytes")
+}
+
 /// The next entry of a file that has `rest` more bytes: its body and its sum. `None`
 /// when it is not all there.
-fn entry(from: &mut impl Read, rest: u64) -> io::Result<Option<(Vec<u8>, Hash)>> {
-    if rest < 8 {
+fn entry(from: &mut impl Read, last: &Hash, rest: u64) -> io::Result<Option<(Vec<u8>, Hash)>> {
+    let Some(rest) = rest.checked_sub(FRONT as u64) else {
+        return Ok(None);
+    };
+    let (mut length, mut found) = ([0; 8], [0; 8]);
+    from.read_exact(&mut length)?;
+    from.read_exact(&mut found)?;
+    if found != check(last, &length) {
         return Ok(None);
     }
-    let mut length = [0; 8];
-    from.read_exact(&mut length)?;
     let length = u64::from_be_bytes(length);
-    if length == 0 || length > (rest - 8).saturating_sub(32) {
+    if length > rest.saturating_sub(32) {
         return Ok(None);
     }
     if length < SHORTEST {
