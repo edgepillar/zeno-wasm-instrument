@@ -529,6 +529,22 @@ func TestSessions(t *testing.T) {
 		// The same through the worker.
 		pending := []types.Hash{}
 		anchorAt := 0 // the first step after the anchor
+		// Every batch the worker made on top of the anchor, from root to root. One
+		// can bring an earlier state back, so a root is held as long as some run of
+		// them leads to it, whichever batch it once was.
+		var made [][2]types.Hash
+		reached := func(root types.Hash) map[types.Hash]bool {
+			seen := map[types.Hash]bool{root: true}
+			for grew := true; grew; {
+				grew = false
+				for _, b := range made {
+					if seen[b[0]] && !seen[b[1]] {
+						seen[b[1]], grew = true, true
+					}
+				}
+			}
+			return seen
+		}
 		asked := 0
 		for k := 0; k < len(steps); {
 			s := steps[k]
@@ -558,6 +574,7 @@ func TestSessions(t *testing.T) {
 					}
 					w.send(frameEnd, u64(part[len(part)-1].record.GlobalInputIndex))
 					got, _, _ := w.batch(c.BatchID, root, part, done, start)
+					made = append(made, [2]types.Hash{root, got.PostStateRoot})
 					root = got.PostStateRoot
 				}
 				if root != c.PostStateRoot {
@@ -617,11 +634,12 @@ func TestSessions(t *testing.T) {
 				if want := steps[anchorAt].batch.Commitment.PreStateRoot; w.anchor != want {
 					t.Fatalf("anchor %s after a failure, want %s", w.anchor, want)
 				}
-				pending, k = nil, anchorAt
+				pending, made, k = nil, nil, anchorAt
 				continue
 			}
 			held[c.PostStateRoot] = s.leaves
 			pending = append(pending, c.PostStateRoot)
+			made = append(made, [2]types.Hash{c.PreStateRoot, c.PostStateRoot})
 			k++
 
 			// Reads and proofs under any root the worker holds.
@@ -641,7 +659,13 @@ func TestSessions(t *testing.T) {
 				}
 				pending, anchorAt = pending[to+1:], anchorAt+to+1
 				counts["accepted"]++
-				if before != root && !slices.Contains(pending, before) {
+				still := reached(root)
+				made = slices.DeleteFunc(made, func(b [2]types.Hash) bool { return !still[b[0]] })
+				if before != root && still[before] {
+					w.look(random, before, held, counts)
+					counts["an earlier root still held"]++
+				}
+				if !still[before] {
 					kind := []byte{frameBegin, frameAccept, frameRead, frameProve}[random.Intn(4)]
 					switch kind {
 					case frameBegin:
@@ -673,7 +697,7 @@ func TestSessions(t *testing.T) {
 				if w.anchor != want {
 					t.Fatalf("anchor %s after a restart, want %s", w.anchor, want)
 				}
-				pending, k = nil, anchorAt
+				pending, made, k = nil, nil, anchorAt
 				counts["started again"]++
 			}
 		}
