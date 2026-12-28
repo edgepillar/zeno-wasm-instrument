@@ -93,9 +93,14 @@ The vectors notice 60 of the 79. Seven of the 19 they miss end in a halt, which 
 | A chunked call whose bytes do not match `total_size` or `payload_hash` is `VALIDATION_FAILED` | `CV-CHUNKED-CALL-2`, `CV-CHUNKED-CALL-3` |
 | The input hash of an unknown kind covers its first 33 bytes | none: the file stores only those |
 
-This crate gives the receipt of all 286 vectors there, and with them the vectors notice the nine faults too.
 
 Another 130 faults went into the batches, the tree and the encodings. The tests and the three comparisons notice 126 of them. The other four change nothing that can be observed: `replay` compares the whole bundle in the end, for example, so it refuses a missing witness even when nothing else does.
+
+**Every place.** All these faults were chosen by hand. `mutants.py` changes the code of both libraries in one place at a time instead: every comparison, number, operator and statement, 1 970 changes. [In this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52377708321) 70 of them do not compile, 1 732 change what the examples write for Go, and 20 more fail a test. 148 change neither. Most of these cannot be seen: a limit of the engine that nothing reaches, a flag for what the validator refused before, a bound that only saves memory. The session of a batch and the L1 reads are the worker's, so the examples do not show them. Go's session test, tried on 72 changes of these, notices 61, and two do not compile.
+
+Nine changes did not show at first for want of a case. The comparisons have these now: what a call pays for the globals, the table and the segments of its module, `run` returning 0, an index that is exactly the number of types or functions, long forms of integers in constant expressions, one of two functions with a bad `br_table`, and the byte that tells an embedded contract's address.
+
+The same changes against the execution vectors alone turned up eleven more rules that none pins, and [zeno-executor#6](https://github.com/Zeno-L2/zeno-executor/pull/6) has a vector for each now: `CV-FRAME-4`, `CV-RTL-BLOB-4`, `CV-LEN-1`, `CV-READ-8`, `CV-GAS-LAST-4`, `CV-GLOBALS-1`, `CV-OPCODES-1`, `CV-CUSTODY-12`, `CV-MEM-MAX-2`, `CV-EXPORT-OTHER-1` and `CV-QUOTA-10`. The charge for globals matters most: no vector had a contract with one, and every contract of the SDK has. This crate gives the receipt of all 297 vectors there. [With them](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52390668664), a changed cost of any opcode fails a vector.
 
 ## On 32 bits
 
