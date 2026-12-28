@@ -38,6 +38,22 @@ The `call` vectors include `CV-STACK-1`, which fills `MaxOperandStackValues` exa
 
 A generated module is valid by construction. It has blocks, loops, branches with and without a value, branch tables, calls, unreachable code and indices on both sides of the one-byte LEB128 limit. A mutant has one to three bytes of such a module or of a vector's module replaced.
 
+### What the engines compute
+
+A module of the table above mostly traps at its first load. These run to their end, and a module that returns gives its whole memory. Each side instruments with its own pipeline.
+
+| Check | Result |
+|---|---|
+| Every integer operator on every pair of 36 edge values. Each operand is just computed, in a local or a constant, and the result is stored, tested, branched on or selected by | 8 361 modules with 3 762 153 results, no difference |
+| Every load and store at 22 addresses around the end of the page and of the address space, under 7 offsets | 5 852 modules, no difference |
+| `memory.grow` twice under 17 declared limits | 4 896 modules, no difference |
+| `br_table` and `call_indirect` with indices on both sides of their ends | 1 728 modules, no difference |
+| Random programs with calls, loops, memory, globals and host functions. In every fourth one to three bytes are changed | 64 000 000 programs, 55 005 002 of them return, no difference |
+
+The first four are in [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52355791431), the programs in [two](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52342241708) [others](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52352810753). `./programs.sh` runs more of them.
+
+wasmi has a line of a table for most ways to translate an operator. To see whether these modules notice an error, I made one in a copy of wasmi: in one such line (7 tried) or in one operator at one edge (18 tried). Some modules ended in another way each time but one, and that one was in a function wasmi does not call.
+
 ## Where wasmi and the Go pipeline differ
 
 **wasmi accepts more: one case, closed here.** Go refuses a `br_table` whose labels have different types, as Core 1.0 wants. wasmi accepts it where the code is unreachable, because its validator follows a later rule:
@@ -74,7 +90,8 @@ export ZENO_EXECUTOR=<checkout of zeno-executor at f229340>
 
 cargo test --release --workspace   # the published hashes and vectors, the gas table, the frame sizes
 ./check.sh             # both pipelines, both engines and both runtimes, a few minutes
-./check.sh 1500000 20000 500000   # the numbers above
+./check.sh 1500000 20000 500000   # the numbers of the first table
+./programs.sh 1000000 100000      # programs 1 000 000 to 1 099 999
 ```
 
 `check.sh` needs Go, Python 3 and go-zenon at the place the executor's `go.mod` names. It only reads the checkouts. [The workflow](.github/workflows/check.yml) does the same on GitHub.
