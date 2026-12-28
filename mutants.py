@@ -88,7 +88,7 @@ def shown(mutant):
 
 def limits():
     if sys.platform == "linux":
-        resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+        resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
 
 
 def commands(path, work):

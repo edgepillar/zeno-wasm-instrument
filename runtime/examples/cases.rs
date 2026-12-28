@@ -603,20 +603,23 @@ impl Generator {
             }
             3 => {
                 out.push(4);
-                // Refusals, then a pointer and a length: the longest blob, one
-                // byte more, the end of the memory and one byte behind it.
+                // Refusals, then a pointer and a length: nothing at two places,
+                // the longest blob, one byte more, the end of the memory and one
+                // byte behind it.
                 let page = 1 << 16;
                 let values = [
                     i64::MIN,
                     -1,
                     -(1 << 32),
+                    0,
+                    1 << 32,
                     page,
                     page + 1,
                     page << 32,
                     (page + 1) << 32,
                 ];
-                let value = match self.random.below(8) {
-                    7 => self.random.next() as i64,
+                let value = match self.random.below(10) {
+                    9 => self.random.next() as i64,
                     at => values[at],
                 };
                 out.extend(value.to_le_bytes());
@@ -772,7 +775,7 @@ impl Generator {
         match self.random.below(10) {
             // Other code: another number of pages the memory starts with, or a
             // number of the claim.
-            0..=5 => {
+            0..=2 => {
                 let variants = [
                     ("1 8", "2 8"),
                     ("1 8", "1 9"),
@@ -782,6 +785,9 @@ impl Generator {
                 let (from, to) = self.pick(&variants);
                 module = assemble(&SCRIPT.replace(from, to));
             }
+            // The same code with more of what a call pays for before it runs.
+            3..=5 => module = self.furnished(),
+            8 => module = corpus::programs::program(self.random.next()),
             6 => {
                 let at = self.random.below(module.len());
                 module[at] = self.random.next() as u8;
@@ -790,6 +796,34 @@ impl Generator {
             _ => {}
         }
         module
+    }
+
+    /// The script beside globals, a table, data and functions it does not use.
+    fn furnished(&mut self) -> Vec<u8> {
+        let mut more = String::new();
+        for _ in 0..self.random.below(6) {
+            more += self.pick(&[
+                "(global (mut i64) (i64.const 1))",
+                "(global i32 (i32.const -1))",
+            ]);
+        }
+        for _ in 0..self.random.below(4) {
+            more += "(func)";
+        }
+        if self.random.chance(60) {
+            let size = 1 + self.random.below(300);
+            let _ = write!(more, "(table {size} funcref)");
+            for _ in 0..self.random.below(3) {
+                let entries = "$claim ".repeat(self.random.below(size.min(40) + 1));
+                let _ = write!(more, "(elem (i32.const 0) {entries})");
+            }
+        }
+        for _ in 0..self.random.below(4) {
+            let text = "z".repeat(self.random.below(60));
+            let _ = write!(more, "(data (i32.const 40000) \"{text}\")");
+        }
+        let run = "(func (export \"run\")";
+        assemble(&SCRIPT.replace(run, &format!("{more} {run}")))
     }
 
     fn metadata(&mut self) -> Vec<u8> {

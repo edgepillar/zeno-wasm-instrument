@@ -837,6 +837,61 @@ pub fn edges() -> Vec<Vec<u8>> {
     modules.push(wide_branch_table(131_072));
     modules.push(wide_exports(996));
 
+    let mut with = |changes: &[(u8, Vec<u8>)]| {
+        let mut sections = smallest();
+        sections.extend(changes.iter().cloned());
+        modules.push(assemble(&sections));
+    };
+    let body = |code: &[u8]| {
+        let body = [&[0], code, &[0x42, 0, 0x0B]].concat();
+        (10, vector(&[sized(&body)]))
+    };
+
+    // Every index at the last thing there is, and one behind it.
+    let table = || (4, vec![1, 0x70, 0, 1]);
+    for index in 0..=3 {
+        with(&[(3, vec![1, index])]);
+        with(&[table(), (9, vec![1, 0, 0x41, 0, 0x0B, 1, index])]);
+        with(&[body(&[0x41, 0, 0x41, 0, 0x10, index, 0x1A])]);
+        with(&[
+            table(),
+            body(&[0x41, 0, 0x41, 0, 0x41, 0, 0x11, index, 0, 0x1A]),
+        ]);
+        for op in [0x23, 0x20] {
+            let global = (6, vec![1, I32, 1, 0x41, 0, 0x0B]);
+            with(&[global.clone(), body(&[op, index, 0x1A])]);
+            with(&[global, body(&[0x41, 0, op + 1, index])]);
+        }
+    }
+
+    // The integers of constant expressions, in longer forms than needed.
+    for last in 0..=0x7F {
+        for fill in [0x80, 0xFF] {
+            let integer = |len: usize| [vec![fill; len - 1], vec![last]].concat();
+            for len in [5, 6] {
+                let offset = [&[0, 0x41], &integer(len)[..], &[0x0B]].concat();
+                with(&[(6, [&[1, I32, 0], &offset[1..]].concat())]);
+                with(&[(11, [&[1], &offset[..], &[0]].concat())]);
+                with(&[table(), (9, [&[1], &offset[..], &[0]].concat())]);
+            }
+            for len in [9, 10, 11] {
+                with(&[(6, [&[1, I64, 0, 0x42], &integer(len)[..], &[0x0B]].concat())]);
+            }
+        }
+    }
+
+    // Two functions, one of which has a `br_table` with labels of different types.
+    let mixed = [
+        0, 0x02, I32, 0x02, I64, 0x00, 0x0E, 1, 0, 1, 0x0B, 0xA7, 0x0B, 0xAC, 0x0B,
+    ];
+    let plain = [0, 0x42, 0, 0x0B];
+    for bodies in [
+        [sized(&mixed), sized(&plain)],
+        [sized(&plain), sized(&mixed)],
+    ] {
+        with(&[(3, vec![2, 0, 0]), (10, vector(&bodies))]);
+    }
+
     // What stands around the sections.
     let small = assemble(&smallest());
     for end in 1..small.len() {
