@@ -23,7 +23,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fmt::Display,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::PathBuf,
     rc::Rc,
 };
@@ -435,12 +435,16 @@ pub fn serve(channel: Channel<impl Read, impl Write>, open: &[u8]) -> u8 {
         Ok(opened) => opened,
         Err(error) => {
             eprintln!("{name}: the state cannot be opened: {error}");
-            return EXIT_CONFIG;
+            // Another try does not change what is in the log.
+            return match error.kind() {
+                ErrorKind::InvalidData => EXIT_CONFIG,
+                _ => EXIT_BROKEN,
+            };
         }
     };
     if contents.dropped > 0 {
         eprintln!(
-            "{name}: the last {} bytes of the log do not hold",
+            "{name}: the last {} bytes of the log are of no whole entry",
             contents.dropped
         );
     }

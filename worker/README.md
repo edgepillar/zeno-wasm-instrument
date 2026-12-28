@@ -19,7 +19,7 @@ The domain worker sends the inputs one by one and learns at once what each did. 
 
 - **Caps are proven.** A contract that withdraws makes the worker ask for the withdrawal caps. It takes the answer only with the momentum's header, whose hash the input's record has, and a proof of each cap against the state root in it (`runtime/src/l1.rs`). A momentum before version 3 proves nothing: its hash does not cover a state root.
 - **Roots stay pending** until the domain worker accepts one. That one is durable when the worker answers, and every root not built on it is gone.
-- **After a crash** the worker is at the last accepted root. Its log holds as far as its sums do, and what is missing the domain worker catches up from L1.
+- **After a crash** the worker is at the last accepted root, and the domain worker applies the batches after it again, from L1. What a crash can leave at the end of the log is dropped. Damage before the end is not: the worker does not open such a log and ends with status 78, as for a log of another domain or network.
 
 Four things R13 leaves open came up here, and more [on the executor's side](https://github.com/edgepillar/zeno-executor/blob/stf-worker/docs/stf-worker.md#where-the-documents-leave-something-open):
 
@@ -46,7 +46,7 @@ So the state is in memory in both, and a database can wait until a domain has se
 - **Under an executor.** The [prototype](https://github.com/edgepillar/zeno-executor/blob/stf-worker/docs/stf-worker.md#tests) runs release 0.1.1 with this worker as the child of its domain workers. It follows random chains with contracts, another member's batches, restarts, killed workers and reorgs, and has to end with exactly the batches the Go STF makes. In [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52185894877) it did so on 3 200 chains with 402 330 inputs, 10 321 reorgs and 2 837 killed workers. The executor's own tests of its loop run on it as well, and so does [its test on a live devnet](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52175422996/job/161340179079), with two executors and two gateways.
 - **Behind the released gateway.** `go/simulator_gateway_test.go` runs two tests of the gateway itself with this program: it starts the process, answers it from an indexed domain, and each preview has to equal the batch of the same input.
 - **Against the Go simulator.** `go/simulator_test.go` gives every call and deposit of the sequences to both simulators and compares the questions and the results. In some simulations one question gets no answer, and in some a wrong one: a frame cut short, a field out of its range, the answer to another question. Both have to end alike, with the same exit status. The same goes for 101 first frames, good and bad.
-- **The log** is cut at every length and changed in every byte (`tests/log.rs`), and the graph of roots is compared with a list of whole states (`tests/roots.rs`).
+- **The log** is cut at every length and changed in every byte, and no change goes unnoticed (`tests/log.rs`). The graph of roots is compared with a list of whole states (`tests/roots.rs`).
 
 `./check.sh` at the root of the repository runs the comparisons with the driver, the gateway and the Go simulator, and [another workflow](../.github/workflows/executor.yml) runs the executor. For the first three, [this run](https://github.com/edgepillar/zeno-wasm-instrument/actions/runs/52083180011) on GitHub, at `7963748`, found no difference:
 

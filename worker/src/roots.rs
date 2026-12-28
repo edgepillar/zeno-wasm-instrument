@@ -6,7 +6,7 @@
 //! any way from the anchor to a root gives the same state.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     rc::Rc,
 };
 
@@ -43,13 +43,18 @@ impl Roots {
 
     /// Every root that can be reached, with the batch that leads to it first.
     fn reached(&self, from: Hash) -> BTreeMap<Hash, Option<usize>> {
+        let mut leaving: BTreeMap<&Hash, Vec<usize>> = BTreeMap::new();
+        for (at, batch) in self.batches.iter().enumerate() {
+            leaving.entry(&batch.from).or_default().push(at);
+        }
         let mut reached = BTreeMap::from([(from, None)]);
         let mut next = VecDeque::from([from]);
         while let Some(root) = next.pop_front() {
-            for (at, batch) in self.batches.iter().enumerate() {
-                if batch.from == root && !reached.contains_key(&batch.to) {
-                    reached.insert(batch.to, Some(at));
-                    next.push_back(batch.to);
+            for &at in leaving.get(&root).into_iter().flatten() {
+                let to = self.batches[at].to;
+                if let Entry::Vacant(new) = reached.entry(to) {
+                    new.insert(Some(at));
+                    next.push_back(to);
                 }
             }
         }

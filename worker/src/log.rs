@@ -9,13 +9,18 @@
 //! ```
 //!
 //! An entry is synced before anybody hears of it, so a crash can only spoil the last
-//! one, and nothing was built on that. The log holds as far as its sums do. What
-//! stands behind is dropped, whether a crash or damage left it: the anchor is then an
-//! earlier one, which is safe, since the domain worker catches up from L1.
+//! one, and nothing was built on that. What a crash can leave there is dropped: an
+//! entry that is not all there, one whose sum is wrong, or zeros. A wrong sum with
+//! more behind it is no crash, and such a log does not open. Damage to a length can
+//! look like a crash. The anchor is then an earlier one than the domain worker knows,
+//! and it halts; the file is as it was until the next entry is written.
+//!
+//! A log that is written anew has the state in several entries, so that nobody needs
+//! room for all of it twice. All but the last have the root `PART`.
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -33,6 +38,10 @@ const COMPACT_ABOVE: u64 = 64 << 20;
 const STEP: usize = 8 << 20;
 /// What a write takes at least: the tree does work for each, however short it is.
 const LEAST: usize = 512;
+/// The root of an entry that has only a part of a state.
+const PART: Hash = [0xFF; 32];
+/// The shortest body: a root and two counts.
+const SHORTEST: u64 = 32 + 4 + 4;
 
 pub struct Log {
     directory: PathBuf,
@@ -41,7 +50,9 @@ pub struct Log {
     /// The last 32 bytes of the file.
     last: Hash,
     length: u64,
-    /// The length of the file when it had nothing but one entry.
+    /// Whether something behind `length` was dropped and is still there.
+    loose: bool,
+    /// The length of the file when it was last written anew.
     compacted: u64,
     pub compact_above: u64,
 }
@@ -77,38 +88,42 @@ impl Log {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         let mut file = options.open(directory.join(NAME))?;
-        file.try_lock()
-            .map_err(|_| damaged("another process has the log open"))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if bytes.len() < HEAD && head.starts_with(&bytes) {
+        lock(&file)?;
+        let size = file.metadata()?.len();
+        let mut found = Vec::new();
+        (&file).take(HEAD as u64).read_to_end(&mut found)?;
+        if found.len() < HEAD && head.starts_with(&found) {
             // It was never whole, so nothing was ever in it.
             file.set_len(0)?;
             file.rewind()?;
             file.write_all(&head)?;
             sync(&file, directory)?;
-            bytes = head.to_vec();
-        } else if !bytes.starts_with(&head) {
+        } else if found != head {
             return Err(damaged("the log is of another domain, network or version"));
         }
 
         let mut contents = Contents::default();
         let mut last: Hash = head[HEAD - 32..].try_into().expect("32 bytes");
-        let mut rest = &bytes[HEAD..];
-        while let Some((body, sum, behind)) = entry(rest) {
-            if sha3(&[&last, body]) != sum {
+        let mut length = HEAD as u64;
+        let mut whole = true;
+        let mut from = BufReader::new(&file);
+        while let Some((body, sum)) = entry(&mut from, size.saturating_sub(length))? {
+            let end = length + 8 + body.len() as u64 + 32;
+            if sha3(&[&last, &body]) != sum {
+                if end < size {
+                    return Err(damaged("an entry of the log is damaged"));
+                }
                 break;
             }
-            (contents.read(body, &mut progress))
+            whole = (contents.read(&body, &mut progress))
                 .map_err(|Malformed| damaged("an entry of the log is malformed"))?;
-            (last, rest) = (sum, behind);
+            (last, length) = (sum, end);
         }
-        let length = (bytes.len() - rest.len()) as u64;
-        contents.dropped = rest.len() as u64;
-        if contents.dropped > 0 {
-            file.set_len(length)?;
-            file.sync_all()?;
+        drop(from);
+        if !whole {
+            return Err(damaged("the log ends inside a state"));
         }
+        contents.dropped = size.saturating_sub(length);
         file.seek(SeekFrom::Start(length))?;
         let log = Self {
             directory: directory.to_owned(),
@@ -116,6 +131,7 @@ impl Log {
             head,
             last,
             length,
+            loose: contents.dropped > 0,
             compacted: 0,
             compact_above: COMPACT_ABOVE,
         };
@@ -126,6 +142,10 @@ impl Log {
     pub fn append(&mut self, root: &Hash, writes: &Writes, modules: &[Vec<u8>]) -> io::Result<()> {
         let writes = writes.iter().map(|(path, value)| (path, value.as_deref()));
         let entry = encode(&self.last, root, writes, modules);
+        if self.loose {
+            self.file.set_len(self.length)?;
+            self.loose = false;
+        }
         self.file.write_all(&entry)?;
         self.file.sync_data()?;
         self.length += entry.len() as u64;
@@ -146,27 +166,40 @@ impl Log {
         modules: impl Iterator<Item = &'a Vec<u8>>,
         mut progress: impl FnMut(),
     ) -> io::Result<()> {
-        let first: Hash = self.head[HEAD - 32..].try_into().expect("32 bytes");
-        let values = state.values().iter();
-        let writes = values.map(|(path, value)| (path, Some(&value[..])));
-        let modules: Vec<Vec<u8>> = modules.cloned().collect();
-        let entry = encode(&first, &state.tree().root(), writes, &modules);
-
         let path = self.directory.join(NEW_NAME);
         let mut file = File::create(&path)?;
-        file.try_lock()
-            .map_err(|_| damaged("another process has the log open"))?;
+        lock(&file)?;
         file.write_all(&self.head)?;
-        for part in entry.chunks(STEP) {
-            file.write_all(part)?;
-            progress();
+        let mut last: Hash = self.head[HEAD - 32..].try_into().expect("32 bytes");
+        let mut length = HEAD as u64;
+        let mut write = |root: &Hash, part: &mut Vec<(&Hash, Option<&[u8]>)>, modules: &[_]| {
+            let entry = encode(&last, root, part.drain(..), modules);
+            last = *entry.last_chunk().expect("an entry has a sum");
+            length += entry.len() as u64;
+            file.write_all(&entry)
+        };
+        let (mut part, mut size) = (Vec::new(), 0);
+        for (path, value) in state.values() {
+            part.push((path, Some(&value[..])));
+            size += LEAST.max(value.len());
+            if size >= STEP {
+                write(&PART, &mut part, &[])?;
+                size = 0;
+                progress();
+            }
         }
+        for module in modules {
+            write(&PART, &mut Vec::new(), std::slice::from_ref(module))?;
+        }
+        write(&state.tree().root(), &mut part, &[])?;
+        progress();
         file.sync_all()?;
         fs::rename(&path, self.directory.join(NAME))?;
         sync(&file, &self.directory)?;
         self.file = file;
-        self.last = *entry.last_chunk().expect("an entry has a sum");
-        self.length = (HEAD + entry.len()) as u64;
+        self.last = last;
+        self.length = length;
+        self.loose = false;
         self.compacted = self.length;
         Ok(())
     }
@@ -204,18 +237,43 @@ fn encode<'a>(
     out
 }
 
-/// The next entry: its body, its sum and what stands behind it. `None` when it is
-/// not all there.
-fn entry(bytes: &[u8]) -> Option<(&[u8], Hash, &[u8])> {
-    let (length, rest) = bytes.split_first_chunk()?;
-    let length = usize::try_from(u64::from_be_bytes(*length)).ok()?;
-    let (body, rest) = rest.split_at_checked(length)?;
-    let (sum, rest) = rest.split_first_chunk()?;
-    Some((body, *sum, rest))
+/// Holds the file for this process until it is closed.
+fn lock(file: &File) -> io::Result<()> {
+    let held = |_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another process has the log open",
+        )
+    };
+    file.try_lock().map_err(held)
+}
+
+/// The next entry of a file that has `rest` more bytes: its body and its sum. `None`
+/// when it is not all there.
+fn entry(from: &mut impl Read, rest: u64) -> io::Result<Option<(Vec<u8>, Hash)>> {
+    if rest < 8 {
+        return Ok(None);
+    }
+    let mut length = [0; 8];
+    from.read_exact(&mut length)?;
+    let length = u64::from_be_bytes(length);
+    if length == 0 || length > (rest - 8).saturating_sub(32) {
+        return Ok(None);
+    }
+    if length < SHORTEST {
+        return Err(damaged("an entry of the log has no length it may have"));
+    }
+    let length = usize::try_from(length).map_err(|_| damaged("an entry is too long"))?;
+    let mut body = vec![0; length];
+    from.read_exact(&mut body)?;
+    let mut sum = [0; 32];
+    from.read_exact(&mut sum)?;
+    Ok(Some((body, sum)))
 }
 
 impl Contents {
-    fn read(&mut self, body: &[u8], progress: &mut impl FnMut()) -> Result<(), Malformed> {
+    /// Takes an entry in. Returns whether the state is whole with it.
+    fn read(&mut self, body: &[u8], progress: &mut impl FnMut()) -> Result<bool, Malformed> {
         let mut reader = Reader(body);
         let root: Hash = reader.array()?;
         let (mut writes, mut size) = (Vec::new(), 0);
@@ -237,8 +295,12 @@ impl Contents {
             self.modules.push(reader.bytes(u32::MAX)?.to_vec());
         }
         reader.end()?;
-        if self.state.apply(&writes) == Ok(root) {
-            Ok(())
+        let reached = self.state.apply(&writes).map_err(|_| Malformed)?;
+        if root == PART {
+            return Ok(false);
+        }
+        if reached == root {
+            Ok(true)
         } else {
             Err(Malformed)
         }

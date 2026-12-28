@@ -92,7 +92,12 @@ fn a_log_cut_anywhere_ends_at_its_last_whole_entry() {
         assert_eq!(contents.modules.len(), modules);
         let rest = (length as u64).saturating_sub(end);
         assert_eq!(contents.dropped, rest);
-        assert_eq!(fs::metadata(directory.file()).unwrap().len(), end);
+        let now = fs::metadata(directory.file()).unwrap().len();
+        assert_eq!(
+            now,
+            (length as u64).max(after[0].0),
+            "nothing is cut off yet"
+        );
 
         // It goes on from there. Every append waits for the disk.
         if length % 7 != 0 && end != length as u64 {
@@ -105,9 +110,13 @@ fn a_log_cut_anywhere_ends_at_its_last_whole_entry() {
         drop(log);
         let (_, contents) = open(&directory.0).unwrap();
         assert_eq!(contents.state.tree().root(), next);
+        assert_eq!(contents.dropped, 0);
     }
 }
 
+/// No changed byte goes unnoticed. In the last entry it can be the trace of a crash,
+/// and so can a length that is too long anywhere. Every other one is damage, and
+/// leaves the file as it is.
 #[test]
 fn a_log_holds_as_far_as_its_sums() {
     let directory = Directory::new("damage");
@@ -124,10 +133,18 @@ fn a_log_holds_as_far_as_its_sums() {
         }
         let entries = after.iter().rev().find(|(end, ..)| *end <= at as u64);
         let (end, root, modules) = *entries.unwrap();
-        let contents = open(&directory.0).expect("the rest is dropped").1;
-        assert_eq!(contents.state.tree().root(), root, "a changed byte at {at}");
-        assert_eq!(contents.modules.len(), modules);
-        assert_eq!(contents.dropped, whole.len() as u64 - end);
+        let in_length = at as u64 - end < 8;
+        let in_last = end == after[after.len() - 2].0;
+        match open(&directory.0) {
+            Ok((_, contents)) => {
+                assert!(in_last || in_length, "a changed byte at {at}");
+                assert_eq!(contents.state.tree().root(), root, "a changed byte at {at}");
+                assert_eq!(contents.modules.len(), modules);
+                assert_eq!(contents.dropped, whole.len() as u64 - end);
+            }
+            Err(_) => assert!(!in_last || in_length, "a changed byte at {at}"),
+        }
+        assert_eq!(fs::read(directory.file()).unwrap(), bytes);
     }
 
     // A file system can have the length of the last write and zeros in its place.
@@ -192,6 +209,41 @@ fn a_long_log_becomes_one_entry() {
     }
 }
 
+/// A log that was written anew has the state in parts. One that ends with a part has
+/// no state.
+#[test]
+fn a_state_in_parts_is_whole_or_nothing() {
+    let directory = Directory::new("parts");
+    let (mut log, _) = open(&directory.0).unwrap();
+    let mut state = Store::default();
+    let list: Vec<_> = (0..20u32)
+        .map(|n| (sha3(&[&n.to_be_bytes()]), Some(vec![n as u8; 1 << 20])))
+        .collect();
+    let root = state.apply(&list).unwrap();
+    log.append(&root, &list.into_iter().collect(), &[]).unwrap();
+    let modules = [vec![1; 9], vec![2; 5]];
+    log.compact(&state, modules.iter(), || {}).unwrap();
+    drop(log);
+    let bytes = fs::read(directory.file()).unwrap();
+    let (mut end, mut entries) = (52, Vec::new());
+    while end < bytes.len() {
+        end += 8 + 32 + u64::from_be_bytes(*bytes[end..].first_chunk().unwrap()) as usize;
+        entries.push(end);
+    }
+    assert_eq!(entries.len(), 2 + 2 + 1, "two parts, the modules, the rest");
+    let (_, contents) = open(&directory.0).unwrap();
+    assert_eq!(contents.state.tree().root(), root);
+    assert_eq!(contents.modules, modules);
+    for end in &entries[..4] {
+        fs::write(directory.file(), &bytes[..*end]).unwrap();
+        assert!(
+            open(&directory.0).is_err(),
+            "{end} of {} bytes",
+            bytes.len()
+        );
+    }
+}
+
 /// A large state says on the way that it is still loading, in one entry or in many.
 #[test]
 fn a_large_state_loads_with_progress() {
@@ -218,7 +270,7 @@ fn a_large_state_loads_with_progress() {
     assert_eq!(seen, 2 + 1);
     let mut written = 0;
     log.compact(&state, [].iter(), || written += 1).unwrap();
-    assert_eq!(written, 2);
+    assert_eq!(written, 4);
     drop(log);
     assert_eq!(steps(&directory.0).0, 3);
 }
