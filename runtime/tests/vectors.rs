@@ -65,8 +65,8 @@ fn every_vector_ends_in_its_receipt() {
 
         let mut driver = Driver::new(runtime(), store, domain, executor, batch_id);
         let batch = driver.next_batch(&mut iter::once(admitted.clone()));
-        if id == "CV-DEPLOY-SIZE-1" {
-            // Its payload has another length than L1 recorded. The runtime has a
+        if ["CV-DEPLOY-SIZE-1", "CV-CHUNKED-CALL-2"].contains(&id) {
+            // The payload has another length than L1 recorded. The runtime has a
             // status for that, but L1 admits no such input, and no bundle can
             // hold it: the driver stops, as the one of the executor does.
             assert!(batch.is_err());
@@ -111,5 +111,6 @@ fn every_vector_ends_in_its_receipt() {
         let again = replay(&mut runtime(), head, &before, &[admitted], &batch.bundle);
         assert_eq!(again, Ok(batch), "{id}");
     }
-    assert_eq!(vectors.len(), 275);
+    // The release has 275. Later files only add some.
+    assert!(vectors.len() >= 275);
 }

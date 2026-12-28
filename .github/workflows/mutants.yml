@@ -4,6 +4,13 @@ name: mutants
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "run: the comparisons judge; vectors: the execution vectors do"
+        default: run
+      vectors:
+        description: A commit of edgepillar/zeno-executor whose vectors to use, or none for the published ones
+        default: ""
 
 permissions:
   contents: read
@@ -29,6 +36,17 @@ jobs:
           ref: dfd12b806e6a222ff18d7624bb57ca302b149947
           path: zeno-docs
           persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: inputs.vectors != ''
+        with:
+          repository: edgepillar/zeno-executor
+          ref: ${{ inputs.vectors }}
+          path: zeno-executor
+          persist-credentials: false
+      - run: cp zeno-executor/plugins/wasm/testdata/execution-conformance-v1.json zeno-docs/wasm-vm/
+        if: inputs.vectors != ''
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: ./mutants.py run ${{ matrix.part }} 20
+      - run: ./mutants.py "$MODE" ${{ matrix.part }} 20
         working-directory: crate
+        env:
+          MODE: ${{ inputs.mode }}

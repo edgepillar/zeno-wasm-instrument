@@ -5,10 +5,13 @@ same.
 
     ZENO_DOCS=<checkout> ./mutants.py list
     ZENO_DOCS=<checkout> ./mutants.py run <part> <parts>
+    ZENO_DOCS=<checkout> ./mutants.py vectors <part> <parts>
 
 Run it on a clean checkout: it edits the sources and puts them back. "Noticed" means
 that something else reaches the Go side, or nothing at all. A change that is not
-noticed goes to the unit tests and the published vectors after that.
+noticed goes to the unit tests and the published vectors after that. With `vectors`
+only the execution vectors judge: a change they do not notice, though `run` does, is
+in a rule that an implementation can get wrong and still pass them.
 """
 import concurrent.futures, hashlib, os, pathlib, re, resource, struct, subprocess, sys, tempfile
 
@@ -144,6 +147,45 @@ def tests():
         return False
 
 
+def execution_vectors():
+    """Whether every execution vector holds: its receipt and its CodeHash."""
+    command = ["cargo", "test", "--quiet", "--release", "--locked"]
+    only = [["-p", "zeno-wasm-runtime", "--test", "vectors"], ["--test", "parity", "every_code_hash"]]
+    try:
+        return all(subprocess.run(command + args, cwd=ROOT, capture_output=True, timeout=300).returncode == 0 for args in only)
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def compiles():
+    return subprocess.run(["cargo", "check", "--quiet", "--release", "--locked", "--workspace"], cwd=ROOT, capture_output=True).returncode == 0
+
+
+def against_vectors(part, parts):
+    counts = dict.fromkeys(("not compiled", "noticed", "not noticed"), 0)
+    assert execution_vectors(), "the code as it is has to pass"
+    for mutant in everything()[part::parts]:
+        before = change(mutant)
+        try:
+            result = "not compiled" if not compiles() else "noticed" if not execution_vectors() else "not noticed"
+        finally:
+            mutant[0].write_text(before)
+        counts[result] += 1
+        if result == "not noticed":
+            print(f"{result}: {shown(mutant)}", flush=True)
+    print(f"part {part} of {parts}: {counts}", flush=True)
+
+
+def change(mutant):
+    """Makes a change and returns the text of the file before it."""
+    path, number, start, end, new = mutant
+    before = path.read_text()
+    lines = before.splitlines(keepends=True)
+    lines[number] = lines[number][:start] + new + lines[number][end:]
+    path.write_text("".join(lines))
+    return before
+
+
 def run(part, parts):
     vectors = pathlib.Path(os.environ["ZENO_DOCS"]) / "wasm-vm/execution-conformance-v1.json"
     chosen = everything()[part::parts]
@@ -159,12 +201,9 @@ def run(part, parts):
                 known[str(command)] = output(command)
                 assert len(known[str(command)]) == 64, command
         for mutant in chosen:
-            path, number, start, end, new = mutant
-            before = path.read_text()
-            lines = before.splitlines(keepends=True)
-            lines[number] = lines[number][:start] + new + lines[number][end:]
+            path = mutant[0]
+            before = change(mutant)
             try:
-                path.write_text("".join(lines))
                 if not build():
                     result = "not compiled"
                 elif not all(same(part, known) for part in commands(path, work)):
@@ -184,7 +223,7 @@ def run(part, parts):
 if sys.argv[1:] == ["list"]:
     for mutant in everything():
         print(shown(mutant))
-elif len(sys.argv) == 4 and sys.argv[1] == "run":
-    run(int(sys.argv[2]), int(sys.argv[3]))
+elif len(sys.argv) == 4 and sys.argv[1] in ("run", "vectors"):
+    (run if sys.argv[1] == "run" else against_vectors)(int(sys.argv[2]), int(sys.argv[3]))
 else:
     sys.exit(__doc__)
