@@ -482,7 +482,10 @@ pub fn program(of: u64) -> Vec<u8> {
         let mut locals = ty.params.clone();
         let mut groups = Vec::new();
         for _ in 0..1 + random.below(3) {
-            let (count, value_type) = (random.below(4), value_type(random));
+            // Large frames reach the bound on operands before the one on depth.
+            let most = if random.chance(3) { 4000 } else { 4 };
+            let most = most.min(8000 - locals.len());
+            let (count, value_type) = (random.below(most), value_type(random));
             groups.push([number(count), vec![value_type]].concat());
             locals.extend(vec![value_type; count]);
         }
