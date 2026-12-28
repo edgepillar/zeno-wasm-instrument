@@ -89,6 +89,12 @@ def shown(mutant):
     return f"{path.relative_to(ROOT)}:{number + 1}: {changed}"
 
 
+# A change can make a test take all the memory there is, and with it the machine.
+if sys.platform == "linux":
+    host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout.split("host: ")[1].split()[0]
+    os.environ[f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER"] = f"prlimit --as={3 << 30}"
+
+
 def limits():
     if sys.platform == "linux":
         resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
@@ -173,6 +179,8 @@ def against_vectors(part, parts):
         counts[result] += 1
         if result == "not noticed":
             print(f"{result}: {shown(mutant)}", flush=True)
+        if sum(counts.values()) % 20 == 0:
+            print(f"so far: {counts}", flush=True)
     print(f"part {part} of {parts}: {counts}", flush=True)
 
 
