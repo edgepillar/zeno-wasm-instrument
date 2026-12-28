@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Compares both crates with zeno-executor: the outcome of the deployment pipeline
 # on every module of three corpora, what calls of the first one do on both
-# engines, what both make of sequences of inputs, the batches of such sequences,
+# engines, how programs end on both, what both make of sequences of inputs, the batches of such sequences,
 # the state tree with its proofs, which encodings both accept, what both simulators
 # say to the gateway, and the batches the worker applies for a domain worker.
 #
 #   ZENO_EXECUTOR=<checkout at f229340> ZENO_DOCS=<checkout> \
 #     ./check.sh [mutants] [generated] [with unknown operands] [worlds] \
 #     [worlds in batches] [worlds for the simulators] \
-#     [worlds for the worker]
+#     [worlds for the worker] [programs]
 #
 # go-zenon has to stand where the executor's go.mod looks for it. The checkouts
 # are only read: the Go files are laid over the executor for the build.
@@ -21,6 +21,7 @@ worlds=${4:-10000}
 batches=${5:-1000}
 simulated=${6:-3000}
 sessions=${7:-500}
+programs=${8:-100000}
 here=$(cd "$(dirname "$0")" && pwd)
 executor=$(cd "${ZENO_EXECUTOR:?set it to a checkout of zeno-executor}" && pwd)
 artifacts=$(cd "${ZENO_DOCS:?set it to a checkout of zeno-docs}" && pwd)/wasm-vm
@@ -84,6 +85,7 @@ wait $!
 export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases
 go_test TestRuns ./plugins/wasm/internal/engine
 "$examples/runs" "$vectors" "$work/bases" "$work/runs"
+"$here/programs.sh" 0 "$programs"
 
 run() {
   "$examples/outcomes" run "$1" "$2" "$1.rust"

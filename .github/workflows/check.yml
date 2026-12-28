@@ -26,6 +26,9 @@ on:
       sessions:
         description: How many sequences of inputs for the worker
         default: "500"
+      programs:
+        description: How many programs for both engines
+        default: "100000"
 
 permissions:
   contents: read
@@ -71,7 +74,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --release --locked --workspace
         working-directory: crate
-      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS" "$BATCHES" "$SIMULATED" "$SESSIONS"
+      - run: ./check.sh "$MUTANTS" "$GENERATED" "$UNKNOWN" "$WORLDS" "$BATCHES" "$SIMULATED" "$SESSIONS" "$PROGRAMS"
         working-directory: crate
         env:
           MUTANTS: ${{ inputs.mutants || '300000' }}
@@ -81,6 +84,7 @@ jobs:
           BATCHES: ${{ inputs.batches || '1000' }}
           SIMULATED: ${{ inputs.simulated || '3000' }}
           SESSIONS: ${{ inputs.sessions || '500' }}
+          PROGRAMS: ${{ inputs.programs || '100000' }}
 
   # Both libraries without a standard library, and the same bytes from a machine
   # whose pointers have 32 bits.

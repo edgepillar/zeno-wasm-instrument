@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod programs;
+
 /// SplitMix64. `go/outcomes_test.go` has the same generator, so both sides
 /// build the same mutants from a number.
 pub struct Random(pub u64);
@@ -165,6 +167,8 @@ struct Body<'a> {
     table: bool,
     /// Whether unreachable code uses operands of unknown type wherever it may.
     unknown: bool,
+    /// Set for a program: `programs.rs` writes its steps.
+    program: Option<&'a programs::Program>,
 }
 
 impl Body<'_> {
@@ -203,7 +207,11 @@ impl Body<'_> {
             return;
         }
         for value_type in wanted {
-            self.constant(*value_type);
+            if self.program.is_some() {
+                self.operand(*value_type);
+            } else {
+                self.constant(*value_type);
+            }
         }
         self.stack.truncate(self.stack.len() - wanted.len());
     }
@@ -252,8 +260,12 @@ impl Body<'_> {
             (left.len() == result.len() && alike(left, result)) || (unreachable && left.is_empty());
         if !fits {
             while self.stack.len() > height {
-                self.out.push(0x1A);
-                self.stack.pop();
+                let top = self.stack.pop().unwrap();
+                if self.program.is_some() {
+                    self.keep(top);
+                } else {
+                    self.out.push(0x1A);
+                }
             }
             if !unreachable || self.random.chance(50) {
                 for value_type in result {
@@ -279,7 +291,11 @@ impl Body<'_> {
 
     fn run(&mut self, budget: usize) {
         for _ in 0..self.random.below(budget + 1) {
-            self.step(budget);
+            if self.program.is_some() {
+                self.program_step(budget);
+            } else {
+                self.step(budget);
+            }
         }
     }
 
@@ -1045,6 +1061,7 @@ fn module(random: &mut Random, unknown: bool) -> Vec<u8> {
             functions: &functions,
             table: table.is_some(),
             unknown,
+            program: None,
             random: &mut *random,
         };
         if unknown && body.random.chance(60) {
