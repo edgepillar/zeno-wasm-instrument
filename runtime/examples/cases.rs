@@ -200,22 +200,26 @@ impl Generator {
         (0..len).map(|_| self.random.next() as u8).collect()
     }
 
-    /// One of six addresses. Now and then an embedded contract's.
+    /// One of six addresses. Now and then an embedded contract's, which only the
+    /// first byte tells.
     fn sender(&mut self) -> Address {
-        let mut sender = [u8::from(self.random.chance(6)); 20];
-        sender[19] = self.pick(&[1, 2, 3]);
-        sender
+        let class = u8::from(self.random.chance(6));
+        Self::address(class, self.pick(&[1, 2, 3]))
+    }
+
+    fn address(class: u8, last: u8) -> Address {
+        core::array::from_fn(|at| match at {
+            0 => class,
+            19 => last,
+            _ => 1 - class,
+        })
     }
 
     /// Who may upgrade the contract.
     fn owner(&self, contract: &Hash) -> Option<Address> {
         let owner = self.leaves.get(&path(contract, &[0, 4]))?;
         (0..6)
-            .map(|number| {
-                let mut address = [number / 3; 20];
-                address[19] = number % 3 + 1;
-                address
-            })
+            .map(|number| Self::address(number / 3, number % 3 + 1))
             .find(|address| sha3(&[b"L1_CALLER:", address])[..] == owner[..])
     }
 
