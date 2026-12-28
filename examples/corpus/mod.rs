@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod grid;
 pub mod programs;
 
 /// SplitMix64. `go/outcomes_test.go` has the same generator, so both sides
@@ -487,7 +488,13 @@ fn operator(random: &mut Random) -> (u8, Vec<u8>, u8) {
         .flatten()
         .collect();
     let op = ops[random.below(ops.len())];
-    let (wanted, result) = match op {
+    let (wanted, result) = signature(op);
+    (op, wanted, result)
+}
+
+/// The operands and the result of an operator.
+fn signature(op: u8) -> (Vec<u8>, u8) {
+    match op {
         0x45 => (vec![I32], I32),
         0x46..=0x4F => (vec![I32; 2], I32),
         0x50 | 0xA7 => (vec![I64], I32),
@@ -497,8 +504,7 @@ fn operator(random: &mut Random) -> (u8, Vec<u8>, u8) {
         0x79..=0x7B => (vec![I64], I64),
         0x7C..=0x8A => (vec![I64; 2], I64),
         _ => (vec![I32], I64),
-    };
-    (op, wanted, result)
+    }
 }
 
 /// The sections of a small module that is deployed, by id.

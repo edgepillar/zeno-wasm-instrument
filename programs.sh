@@ -3,6 +3,7 @@
 # with its whole memory.
 #
 #   ZENO_EXECUTOR=<checkout at f229340> ./programs.sh <first program> <how many>
+#   ZENO_EXECUTOR=<checkout at f229340> ./programs.sh operators|accesses|growth|choices
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,7 +22,7 @@ print(json.dumps({"Replace": {
 }}))
 PY
 mkfifo "$work/pipe"
-"$here/target/release/examples/programs" "$1" "$2" > "$work/pipe" &
-(cd "$executor" && PROGRAMS_FILE=$work/pipe PROGRAMS_COUNT=$2 go test -v -count=1 -timeout 170m \
+"$here/target/release/examples/programs" "$@" > "$work/pipe" &
+(cd "$executor" && PROGRAMS_FILE=$work/pipe PROGRAMS_COUNT=${2:-} go test -v -count=1 -timeout 170m \
   -overlay "$work/overlay.json" -run '^TestPrograms$' ./plugins/wasm/internal/engine)
 wait $!

@@ -5,7 +5,10 @@
 //!
 //! ```text
 //! programs <first program> <number of programs> > <file or pipe>
+//! programs <operators, accesses, growth or choices> > <file or pipe>
 //! ```
+//!
+//! The words name the sets of `examples/corpus/grid.rs`.
 
 #[path = "../../examples/corpus/mod.rs"]
 mod corpus;
@@ -20,7 +23,7 @@ use std::{
 };
 
 use corpus::{
-    Random, mutant,
+    Random, grid, mutant,
     programs::{edge, program},
 };
 use zeno_wasm_instrument::derive;
@@ -37,8 +40,8 @@ fn sized(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-/// The record of one program: everything a run needs, then what came of it.
-fn record(number: u64) -> Vec<u8> {
+/// A program with something to run it on.
+fn random_record(number: u64) -> Vec<u8> {
     let random = &mut Random(!number ^ 0x5255_4E53);
     let whole = program(number);
     let changed = number % 4 == 3;
@@ -78,9 +81,21 @@ fn record(number: u64) -> Vec<u8> {
         _ => 3_000_000,
     };
 
+    record(number, &module, instrumented, &frame, leaves, budget)
+}
+
+/// The record of one run: everything it needs, then what came of it.
+fn record(
+    number: u64,
+    module: &[u8],
+    instrumented: Vec<u8>,
+    frame: &[u8],
+    leaves: BTreeMap<[u8; 32], Vec<u8>>,
+    budget: u64,
+) -> Vec<u8> {
     let mut out = number.to_be_bytes().to_vec();
-    sized(&mut out, &module);
-    sized(&mut out, &frame);
+    sized(&mut out, module);
+    sized(&mut out, frame);
     out.extend((leaves.len() as u32).to_be_bytes());
     for (path, value) in &leaves {
         out.extend(path);
@@ -90,15 +105,8 @@ fn record(number: u64) -> Vec<u8> {
 
     let module = wasmi::Module::new(&engine::engine(), instrumented).unwrap();
     let mut state = Observed::new(Rc::new(leaves));
-    let outcome = engine::run(
-        &module,
-        [0; 32],
-        MAX_RETURN_DATA,
-        &mut state,
-        &frame,
-        budget,
-    )
-    .expect("the budget fits");
+    let outcome = engine::run(&module, [0; 32], MAX_RETURN_DATA, &mut state, frame, budget)
+        .expect("the budget fits");
     // The number is the one of zeno-executor's `OutcomeKind`.
     let (kind, value, data) = match outcome.end {
         End::Returned(blob) => (0, 0, blob),
@@ -121,9 +129,33 @@ fn record(number: u64) -> Vec<u8> {
 }
 
 fn main() {
-    let mut args = env::args().skip(1).map(|arg| arg.parse::<u64>());
-    let (Some(Ok(first)), Some(Ok(count)), None) = (args.next(), args.next(), args.next()) else {
-        panic!("programs <first program> <number of programs>");
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let set = match args[..] {
+        ["operators"] => grid::operators(),
+        ["accesses"] => grid::accesses(),
+        ["growth"] => grid::growth(),
+        ["choices"] => grid::choices(),
+        _ => Vec::new(),
+    };
+    let (first, count) = match args[..] {
+        [_] if !set.is_empty() => (0, set.len() as u64),
+        [first, count] => (first.parse().unwrap(), count.parse().unwrap()),
+        _ => panic!("see the head of this file for what to give"),
+    };
+    let made = |number: u64| match set.get(number as usize) {
+        None => random_record(number),
+        Some(module) => {
+            let instrumented = derive(module, engine::accepts).expect("it can be deployed");
+            record(
+                number,
+                module,
+                instrumented,
+                &[],
+                BTreeMap::new(),
+                3_000_000,
+            )
+        }
     };
     let next = AtomicU64::new(first);
     thread::scope(|scope| {
@@ -136,7 +168,7 @@ fn main() {
                     }
                     let mut part = Vec::new();
                     for number in from..(from + 64).min(first + count) {
-                        sized(&mut part, &record(number));
+                        sized(&mut part, &made(number));
                     }
                     stdout().lock().write_all(&part).expect("write the records");
                 }

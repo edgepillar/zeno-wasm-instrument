@@ -142,7 +142,7 @@ func TestPrograms(t *testing.T) {
 	for _, n := range kinds {
 		total += n
 	}
-	if want, _ := strconv.Atoi(os.Getenv("PROGRAMS_COUNT")); total != want {
+	if want, err := strconv.Atoi(os.Getenv("PROGRAMS_COUNT")); total == 0 || err == nil && total != want {
 		t.Errorf("%d programs, want %d", total, want)
 	}
 	t.Logf("%d returned, %d aborted, %d out of gas, %d trapped, %d aborted with too much; %d different",

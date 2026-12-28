@@ -85,6 +85,7 @@ wait $!
 export RUNS_VECTORS=$vectors RUNS_FILE=$work/runs OUTCOMES_BASES=$work/bases
 go_test TestRuns ./plugins/wasm/internal/engine
 "$examples/runs" "$vectors" "$work/bases" "$work/runs"
+for set in operators accesses growth choices; do "$here/programs.sh" "$set"; done
 "$here/programs.sh" 0 "$programs"
 
 run() {
