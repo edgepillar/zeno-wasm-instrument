@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  EXECUTOR: dbaf770eaaf480934c1aa26df173ade2dddb5931
+  EXECUTOR: d1ee7919a1ad863952c2fe2f72b1ce6778f3feb7
   GO_ZENON: 1622f4339e3aa6729714234dab002cdc5d946d0c
   STF_WORKER: ${{ github.workspace }}/crate/target/release/zeno-wasm-worker
 
