@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -801,6 +802,24 @@ func TestSessionsRefuse(t *testing.T) {
 	}
 	empty := rootOf(t, state.OpenEmpty())
 	begin := func(w *stf) { w.send(frameBegin, u64(1), empty[:], make([]byte, 20), make([]byte, 32)) }
+	// An input of a kind nobody knows, as long as a call with a payload of size bytes.
+	long := func(size int) func(*stf) {
+		return func(w *stf) {
+			i := purchase(1)
+			i.record.InputEncoding = append([]byte{99}, make([]byte, 32+32+8+32+32+4+size)...)
+			begin(w)
+			w.send(frameInput, i.frame()...)
+		}
+	}
+	// An input that has no payload, with one.
+	loaded := func(size int) func(*stf) {
+		return func(w *stf) {
+			i := purchase(1)
+			i.in.Ctx.SourceData = make([]byte, size)
+			begin(w)
+			w.send(frameInput, i.frame()...)
+		}
+	}
 	run := func(w *stf, indices ...uint64) {
 		for _, index := range indices {
 			if w.apply(purchase(index), honest, new(int)) == nil {
@@ -839,12 +858,11 @@ func TestSessionsRefuse(t *testing.T) {
 			begin(w)
 			w.send(frameInput, i.frame()...)
 		}, 2, 1},
-		"a payload with an input that has none": {func(w *stf) {
-			i := purchase(1)
-			i.in.Ctx.SourceData = []byte{1}
-			begin(w)
-			w.send(frameInput, i.frame()...)
-		}, 3, 3},
+		"a payload with an input that has none": {loaded(1), 3, 3},
+		"a payload of 1 MiB":                    {loaded(1 << 20), 3, 3},
+		"a payload above 1 MiB":                 {loaded(1<<20 + 1), gone, 1},
+		"the longest input":                     {long(15 << 10), 2, 1},
+		"an input that is longer":               {long(15<<10 + 1), gone, 1},
 		"an input after a batch that did not begin": {func(w *stf) {
 			begin(w)
 			run(w, 1)
@@ -883,6 +901,19 @@ func TestSessionsRefuse(t *testing.T) {
 		}
 	}
 
+	// As much as it takes.
+	most := startWorker(t)
+	most.send(frameOpen, u32(sessionID), field(bytes.Repeat([]byte("a"), 256)), field([]byte(t.TempDir())))
+	most.expect(frameHello)
+	most.send(frameProve, empty[:], u16(128), make([]byte, 128*32))
+	if n := len(most.expect(frameProofs)); n < 128 {
+		t.Errorf("%d bytes for 128 proofs", n)
+	}
+	_ = most.conn.Close()
+	if code := most.wait(); code != 0 {
+		t.Errorf("the worker with the longest name ends with %d", code)
+	}
+
 	// What it does not open. Another try can help when somebody has the state open or
 	// the file system fails, and in no other case.
 	dir, damaged := t.TempDir(), t.TempDir()
@@ -898,6 +929,7 @@ func TestSessionsRefuse(t *testing.T) {
 		"a file as directory":       {"testnet", os.Args[0], 1},
 		"mainnet":                   {"mainnet", t.TempDir(), 78},
 		"no network":                {"", t.TempDir(), 1},
+		"a name of 257 bytes":       {strings.Repeat("a", 257), t.TempDir(), 1},
 		"no directory":              {"testnet", "", 1},
 		"a damaged state":           {"testnet", damaged, 78},
 	} {

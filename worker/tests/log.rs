@@ -345,3 +345,22 @@ fn a_large_state_loads_with_progress() {
     drop(log);
     assert_eq!(steps(&directory.0).0, 3);
 }
+
+/// A log has to open with a later version, so its bytes stay as they are. A new format
+/// needs a new head, whose first 16 bytes name it.
+#[test]
+fn the_format_stays() {
+    let directory = Directory::new("format");
+    let (mut log, _) = open(&directory.0).unwrap();
+    let mut state = Store::default();
+    for (writes, modules) in moves() {
+        let list: Vec<_> = writes.clone().into_iter().collect();
+        let root = state.apply(&list).unwrap();
+        log.append(&root, &writes, &modules).unwrap();
+    }
+    let bytes = fs::read(directory.file()).unwrap();
+    assert_eq!(bytes[..20], *b"zeno-stf state 2\0\0\0\x07");
+    let sum: String = sha3(&[&bytes]).iter().map(|b| format!("{b:02x}")).collect();
+    let known = "6be6cc2f21d30543523033ffa85ef1666026e824e10c5dfdcc082432efda5242";
+    assert_eq!((bytes.len(), sum.as_str()), (687, known));
+}

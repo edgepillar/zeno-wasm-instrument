@@ -146,6 +146,12 @@ func spoil(m simipc.Message, how int) []byte {
 		frame[4] = byte(simipc.TypeCaps)
 	case 11:
 		frame[4] = byte(simipc.TypeUnavailable)
+	case 12:
+		// A contract without code, or a frame cut short.
+		if frame = frame[:5]; frame[4] == byte(simipc.TypeCode) {
+			frame = append(frame, 1, 0, 0, 0, 0)
+		}
+		resize()
 	default:
 		// Caps with one more or less, and a value that is there without a flag.
 		if len(frame) > 6 {
@@ -157,7 +163,7 @@ func spoil(m simipc.Message, how int) []byte {
 }
 
 // The first cuts of them are no whole frame.
-const cuts, spoils = 3, 13
+const cuts, spoils = 3, 14
 
 // ends writes the last bytes of a gateway and waits for the exit status. A
 // simulator that goes on after a whole frame is told apart from one that ends by

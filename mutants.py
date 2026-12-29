@@ -20,7 +20,8 @@ tests and the published vectors after that.
 the executor and the gateway do.
 
 `executor` changes the lines the prototype of the executor has and the release does
-not. The tests of the package judge, then random chains, then the rest of the loop's.
+not. The tests of the package judge, then random chains, then the rest of the loop's,
+once on the worker and once on the STF in Go.
 """
 import concurrent.futures, hashlib, json, os, pathlib, re, resource, shutil, signal, struct, subprocess, sys, tempfile
 
@@ -323,7 +324,9 @@ def against_the_executor(part, parts):
         return passes("test", "-count=1", "-timeout=240s", "-run=TestSTFWorlds", "./runtime", **worlds)
 
     def loop():
-        return passes("test", "-count=1", "-timeout=560s", "-failfast", "-skip=TestSTFWorlds", "./runtime")
+        # Once on the worker, and once on the STF in Go.
+        test = ["test", "-count=1", "-timeout=560s", "-failfast", "-skip=TestSTFWorlds", "./runtime"]
+        return passes(*test) and passes(*test, STF_WORKER="")
 
     assert subprocess.run(["cargo", "build", "--release", "--locked", "-p", "zeno-wasm-worker"], cwd=ROOT).returncode == 0
     chosen = prototype()[part::parts]
