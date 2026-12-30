@@ -20,9 +20,11 @@
 //! does not open.
 //!
 //! A process that ends between the write of an entry and its sync leaves a whole one
-//! that is not durable. So a log is synced when it is opened, with its name, before
-//! anybody hears of its last entry. Without that, a power loss could take away several
-//! entries at once, or leave a gap before the last.
+//! that is not durable, and so does a sync that fails. So a log that is opened gets its
+//! last entry written again and is synced, with its name, before anybody hears of that
+//! entry. The sync alone would not do: Linux reports a failed one once and may then take
+//! the pages for clean. Without this, a power loss could take away several entries at
+//! once, or leave a gap before the last.
 //!
 //! A damaged length looks like the trace of a crash. The anchor is then an earlier one
 //! than the domain worker knows, which halts, unless it is the one just before: from
@@ -121,6 +123,8 @@ impl Log {
         let mut contents = Contents::default();
         let mut last: Hash = head[HEAD - 32..].try_into().expect("32 bytes");
         let mut length = HEAD as u64;
+        // Where the last entry begins, or the head when there is none.
+        let mut tail = 0;
         let mut whole = true;
         let mut from = BufReader::new(&file);
         while let Some((body, sum)) = entry(&mut from, &last, size.saturating_sub(length))? {
@@ -133,13 +137,18 @@ impl Log {
             }
             whole = (contents.read(&body, &mut progress))
                 .map_err(|Malformed| damaged("an entry of the log is malformed"))?;
-            (last, length) = (sum, end);
+            (last, tail, length) = (sum, length, end);
         }
         drop(from);
         if !whole {
             return Err(damaged("the log ends inside a state"));
         }
         // An earlier process may have ended before it synced what is here.
+        let mut again = vec![0; (length - tail) as usize];
+        file.seek(SeekFrom::Start(tail))?;
+        file.read_exact(&mut again)?;
+        file.seek(SeekFrom::Start(tail))?;
+        file.write_all(&again)?;
         sync(&file, directory)?;
         contents.dropped = size.saturating_sub(length);
         file.seek(SeekFrom::Start(length))?;

@@ -12,8 +12,8 @@ What has to hold:
 - A file is synced before it takes the name of another.
 - A new name is synced with its directory.
 - After a file was cut, that is synced before something new is written behind it.
-- A log is synced each time it is opened, with its directory: whoever wrote it may have
-  ended before that.
+- A log is written to and then synced each time it is opened, with its directory: whoever
+  wrote its last entry may have ended before the sync, or the sync may have failed.
 """
 import os, pathlib, re, subprocess, sys, tempfile
 
@@ -23,7 +23,7 @@ CALLS = "openat,write,pwrite64,writev,ftruncate,fsync,fdatasync,rename,renameat,
 
 def check(trace, directory):
     dirty, cut, known, names, done, faults = set(), set(), set(), False, 0, []
-    synced = set()  # since the last step
+    synced, written = set(), set()  # since the last step
     path = lambda line: m[1] if (m := re.search(r"\((?:\d+)<([^>]*)>", line)) else None
     for line in trace:
         call = re.match(r"(?:\d+ +)?(\w+)\(", line)
@@ -44,11 +44,14 @@ def check(trace, directory):
                 faults.append(f"{step}: a new name is not synced")
             if " log" in step and not {str(directory), f"{directory}/state.log"} <= synced:
                 faults.append(f"{step}: the log was opened without a sync")
-            synced = set()
+            if " log" in step and f"{directory}/state.log" not in written and "anew" not in step:
+                faults.append(f"{step}: the last entry was not written again")
+            synced, written = set(), set()
         elif call in ("write", "pwrite64", "writev") and file and file.startswith(str(directory)):
             if file in cut:
                 faults.append(f"written behind a cut that is not synced: {file}")
             dirty.add(file)
+            written.add(file)
         elif call == "ftruncate" and file:
             dirty.add(file)
             # A log cut to nothing had nothing in it.
