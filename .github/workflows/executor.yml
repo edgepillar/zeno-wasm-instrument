@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  EXECUTOR: d1ee7919a1ad863952c2fe2f72b1ce6778f3feb7
+  EXECUTOR: f1a2f6005758874780f6a6fe7ad2441eb416978a
   GO_ZENON: 1622f4339e3aa6729714234dab002cdc5d946d0c
   STF_WORKER: ${{ github.workspace }}/crate/target/release/zeno-wasm-worker
 
@@ -68,6 +68,12 @@ jobs:
       # two gateways follow the chains as well.
       - run: mkdir /dev/shm/worlds && TMPDIR=/dev/shm/worlds STF_FIRST=$((PART * 100000 + 1)) STF_REORGS=$((PART % 2 * 33 + 7)) STF_GATEWAY=$([ "$PART" -lt 4 ] || echo 1) go test -count=1 -timeout 40m -run TestSTFWorlds -v ./runtime | grep -v '^20'
         shell: bash
+        env:
+          PART: ${{ matrix.part }}
+          STF_WORLDS: ${{ inputs.worlds || '150' }}
+
+      # The supervisor's side, which needs no STF worker.
+      - run: TMPDIR=/dev/shm/worlds SUB_FIRST=$((PART * 100000 + 1)) SUB_WORLDS=$((STF_WORLDS * 5)) go test -count=1 -timeout 40m -run TestSubmissionWorlds -v ./internal/supervisor
         env:
           PART: ${{ matrix.part }}
           STF_WORLDS: ${{ inputs.worlds || '150' }}
