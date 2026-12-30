@@ -32,6 +32,9 @@ fn main() {
     append(&mut log, 1);
     append(&mut log, 2);
     drop(log);
+    // The process before may have ended without the last sync.
+    drop(open());
+    done("a log opened again");
 
     // What a crash can leave.
     let mut file = OpenOptions::new()

@@ -19,6 +19,11 @@
 //! file ends with the entry. A wrong sum with more behind it is damage, and such a log
 //! does not open.
 //!
+//! A process that ends between the write of an entry and its sync leaves a whole one
+//! that is not durable. So a log is synced when it is opened, with its name, before
+//! anybody hears of its last entry. Without that, a power loss could take away several
+//! entries at once, or leave a gap before the last.
+//!
 //! A damaged length looks like the trace of a crash. The anchor is then an earlier one
 //! than the domain worker knows, which halts, unless it is the one just before: from
 //! there it can go on. The file is as it was until the next entry is written.
@@ -109,7 +114,6 @@ impl Log {
             file.set_len(0)?;
             file.rewind()?;
             file.write_all(&head)?;
-            sync(&file, directory)?;
         } else if found != head {
             return Err(damaged("the log is of another domain, network or version"));
         }
@@ -135,6 +139,8 @@ impl Log {
         if !whole {
             return Err(damaged("the log ends inside a state"));
         }
+        // An earlier process may have ended before it synced what is here.
+        sync(&file, directory)?;
         contents.dropped = size.saturating_sub(length);
         file.seek(SeekFrom::Start(length))?;
         let log = Self {
@@ -219,7 +225,7 @@ impl Log {
     }
 }
 
-/// Makes a new file durable, and its name.
+/// Makes a file durable, and its name.
 fn sync(file: &File, directory: &Path) -> io::Result<()> {
     file.sync_all()?;
     File::open(directory)?.sync_all()
