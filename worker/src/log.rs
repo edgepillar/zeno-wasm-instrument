@@ -123,8 +123,8 @@ impl Log {
         let mut contents = Contents::default();
         let mut last: Hash = head[HEAD - 32..].try_into().expect("32 bytes");
         let mut length = HEAD as u64;
-        // Where the last entry begins, or the head when there is none.
-        let mut tail = 0;
+        // The last entry as it was checked, or the head when there is none.
+        let mut again = head.to_vec();
         let mut whole = true;
         let mut from = BufReader::new(&file);
         while let Some((body, sum)) = entry(&mut from, &last, size.saturating_sub(length))? {
@@ -137,17 +137,21 @@ impl Log {
             }
             whole = (contents.read(&body, &mut progress))
                 .map_err(|Malformed| damaged("an entry of the log is malformed"))?;
-            (last, tail, length) = (sum, length, end);
+            let front = (body.len() as u64).to_be_bytes();
+            again.clear();
+            again.extend(front);
+            again.extend(check(&last, &front));
+            again.extend(body);
+            again.extend(sum);
+            (last, length) = (sum, end);
         }
         drop(from);
         if !whole {
             return Err(damaged("the log ends inside a state"));
         }
-        // An earlier process may have ended before it synced what is here.
-        let mut again = vec![0; (length - tail) as usize];
-        file.seek(SeekFrom::Start(tail))?;
-        file.read_exact(&mut again)?;
-        file.seek(SeekFrom::Start(tail))?;
+        // An earlier process may have ended before it synced what is here. It is not
+        // read again: after a failed sync the pages can leave the memory at any time.
+        file.seek(SeekFrom::Start(length - again.len() as u64))?;
         file.write_all(&again)?;
         sync(&file, directory)?;
         contents.dropped = size.saturating_sub(length);

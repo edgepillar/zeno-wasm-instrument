@@ -23,7 +23,8 @@ CALLS = "openat,write,pwrite64,writev,ftruncate,fsync,fdatasync,rename,renameat,
 
 def check(trace, directory):
     dirty, cut, known, names, done, faults = set(), set(), set(), False, 0, []
-    synced, written = set(), set()  # since the last step
+    synced, sizes = set(), []  # since the last step; of the writes to the log
+    entry = 0  # the size of the last entry
     path = lambda line: m[1] if (m := re.search(r"\((?:\d+)<([^>]*)>", line)) else None
     for line in trace:
         call = re.match(r"(?:\d+ +)?(\w+)\(", line)
@@ -44,14 +45,17 @@ def check(trace, directory):
                 faults.append(f"{step}: a new name is not synced")
             if " log" in step and not {str(directory), f"{directory}/state.log"} <= synced:
                 faults.append(f"{step}: the log was opened without a sync")
-            if " log" in step and f"{directory}/state.log" not in written and "anew" not in step:
+            if step == "an entry":
+                entry = sizes[-1]
+            elif "anew" not in step and (entry not in sizes if entry else not sizes):
                 faults.append(f"{step}: the last entry was not written again")
-            synced, written = set(), set()
+            synced, sizes = set(), []
         elif call in ("write", "pwrite64", "writev") and file and file.startswith(str(directory)):
             if file in cut:
                 faults.append(f"written behind a cut that is not synced: {file}")
             dirty.add(file)
-            written.add(file)
+            if file == f"{directory}/state.log":
+                sizes.append(int(re.search(r"= (\d+)$", line)[1]))
         elif call == "ftruncate" and file:
             dirty.add(file)
             # A log cut to nothing had nothing in it.
