@@ -1,0 +1,75 @@
+name: pull requests
+
+# Runs what the CI of zeno-executor runs, and its test on a live devnet, on a branch
+# that merges all my open pull requests there:
+# https://github.com/edgepillar/zeno-executor/tree/combined/open-prs
+
+on:
+  workflow_dispatch:
+    inputs:
+      executor:
+        description: The commit of edgepillar/zeno-executor
+        default: 58f6233cc47bc77d4a094891835cd28753201099
+      devnet:
+        description: Also the live devnet, which takes about two hours
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  GO_ZENON: 1622f4339e3aa6729714234dab002cdc5d946d0c
+
+defaults:
+  run:
+    working-directory: zeno/zeno-executor
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - &executor
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: edgepillar/zeno-executor
+          ref: ${{ inputs.executor }}
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - &go-zenon
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: digitalSloth/go-zenon
+          ref: ${{ env.GO_ZENON }}
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - &go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: zeno/zeno-executor/go.mod
+          cache-dependency-path: zeno/zeno-executor/go.sum
+      - run: ./scripts/check-go-zenon.sh
+      - run: go build ./... && go vet ./...
+      - run: go test -timeout 40m ./...
+      - run: go test -tags devnet -count=1 -run '^TestDevnetBuild' ./internal/znnd/ ./internal/supervisor/ ./internal/gateway/ ./worker/
+      - run: ./scripts/check-go-zenon-test.sh
+
+  # The tests that need root: uids, cgroups and network namespaces.
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *executor
+      - *go-zenon
+      - run: docker compose -f docker/compose.test.yml run --build --rm test
+
+  devnet:
+    if: inputs.devnet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - *executor
+      - *go-zenon
+      - *go
+      - run: ./scripts/devnet-test.sh
