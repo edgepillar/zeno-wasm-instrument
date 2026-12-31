@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
     inputs:
       executor:
-        description: The commit of edgepillar/zeno-executor
-        default: 58f6233cc47bc77d4a094891835cd28753201099
+        description: The branch or commit of edgepillar/zeno-executor
+        default: combined/open-prs
       devnet:
         description: Also the live devnet, which takes about two hours
         type: boolean
@@ -27,8 +27,12 @@ defaults:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - &executor
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -63,6 +67,15 @@ jobs:
       - *executor
       - *go-zenon
       - run: docker compose -f docker/compose.test.yml run --build --rm test
+
+  vuln:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *executor
+      - *go-zenon
+      - *go
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   devnet:
     if: inputs.devnet
