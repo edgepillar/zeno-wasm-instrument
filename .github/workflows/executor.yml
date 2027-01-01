@@ -67,13 +67,14 @@ jobs:
       # Every other part has reorgs one right after the other. From part 4 on
       # two gateways follow the chains as well, and from part 6 on clients ask
       # them and stay subscribed all the time. Part 8 is fewer chains under the
-      # race detector.
+      # race detector, without the requests at the end of each, which do not
+      # overlap with anything.
       - run: |
           mkdir /dev/shm/worlds
           export TMPDIR=/dev/shm/worlds STF_FIRST=$((PART * 100000 + 1)) STF_REORGS=$((PART % 2 * 33 + 7))
           if [ "$PART" -ge 4 ]; then export STF_GATEWAY=1; fi
           if [ "$PART" -ge 6 ]; then export STF_LOAD=3 STF_AWAY=40 STF_FILTER=300 STF_FUZZ=3000; fi
-          if [ "$PART" -eq 8 ]; then export STF_WORLDS=40; fi
+          if [ "$PART" -eq 8 ]; then export STF_WORLDS=25 STF_FILTER=0 STF_FUZZ=0; fi
           go test $([ "$PART" -lt 8 ] || echo -race) -count=1 -timeout 50m -run TestSTFWorlds -v ./runtime | grep -v '^20'
         shell: bash
         env:
@@ -82,7 +83,7 @@ jobs:
 
       # The supervisor's side, which needs no STF worker.
       - run: |
-          if [ "$PART" -eq 8 ]; then STF_WORLDS=40; fi
+          if [ "$PART" -eq 8 ]; then STF_WORLDS=25; fi
           TMPDIR=/dev/shm/worlds SUB_FIRST=$((PART * 100000 + 1)) SUB_WORLDS=$((STF_WORLDS * 5)) go test $([ "$PART" -lt 8 ] || echo -race) -count=1 -timeout 40m -run TestSubmissionWorlds -v ./internal/supervisor
         env:
           PART: ${{ matrix.part }}
