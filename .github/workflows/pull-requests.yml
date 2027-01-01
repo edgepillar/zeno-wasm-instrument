@@ -14,6 +14,10 @@ on:
         description: Also the live devnet, which takes about two hours
         type: boolean
         default: true
+      race:
+        description: Also every test under the race detector, as a user and as root
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -76,6 +80,24 @@ jobs:
       - *go-zenon
       - *go
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  # The CI of zeno-executor does not do this.
+  race:
+    if: inputs.race
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        as: [user, root]
+    steps:
+      - *executor
+      - *go-zenon
+      - *go
+      - if: matrix.as == 'user'
+        run: go test -race -timeout 60m ./...
+      - if: matrix.as == 'root'
+        run: docker compose -f docker/compose.test.yml run --build --rm test go test -race -p 1 -timeout 60m ./...
 
   devnet:
     if: inputs.devnet
