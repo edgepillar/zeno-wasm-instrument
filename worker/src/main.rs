@@ -14,6 +14,8 @@ fn main() -> ExitCode {
         Ok(to) => zeno_wasm_worker::serve(channel, to).into(),
         Err(error) => {
             eprintln!("worker: descriptor 3 is no channel: {error}");
+            // Closing a descriptor that is not open would abort.
+            std::mem::forget(channel);
             ExitCode::FAILURE
         }
     }
